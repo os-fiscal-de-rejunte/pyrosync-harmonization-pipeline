@@ -1,0 +1,61 @@
+"""Persistence ports for partitioned Parquet lakehouse, quarantine, and raw blobs."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from pathlib import Path
+
+import polars as pl
+import pyarrow as pa
+
+
+class PartitionedParquetRepositoryPort(ABC):
+    """Atomic Hive-partitioned Parquet repository port."""
+
+    @abstractmethod
+    def scan(
+        self,
+        dataset_name: str,
+        columns: Sequence[str] | None = None,
+        filters: pl.Expr | None = None,
+        expected_arrow_schema: pa.Schema | None = None,
+    ) -> pl.LazyFrame:
+        """Lazily scans Parquet partitions matching optional column projection and filters."""
+
+    @abstractmethod
+    def write_partitioned_atomic(
+        self,
+        lf: pl.LazyFrame,
+        dataset_name: str,
+        partition_cols: Sequence[str],
+        expected_arrow_schema: pa.Schema,
+        run_id: str,
+        replace_partitions: bool = True,
+        target_partitions: Sequence[tuple[str | int, ...]] | None = None,
+    ) -> int:
+        """Atomically writes staged Parquet files and retires stale leaves cleanly."""
+
+
+class QuarantineSinkPort(ABC):
+    """Dead-letter persistence port for invalid or drift-quarantined rows."""
+
+    @abstractmethod
+    def write_quarantine(self, quarantine_lf: pl.LazyFrame, dataset_name: str, run_id: str) -> int:
+        """Persists quarantined records lazily and returns quarantined row count."""
+
+
+class RawBlobStorePort(ABC):
+    """Immutable SHA-256 raw payload archive port."""
+
+    @abstractmethod
+    def put_bytes(self, relative_key: str, data: bytes) -> tuple[str, str]:
+        """Stores bytes under raw_blobs and returns (uri, sha256_hex)."""
+
+    @abstractmethod
+    def put_file(self, relative_key: str, src_path: Path) -> tuple[str, str]:
+        """Atomically archives a local file under raw_blobs and returns (uri, sha256_hex)."""
+
+    @abstractmethod
+    def verify_checksum(self, uri: str, expected_sha256: str) -> bool:
+        """Verifies SHA-256 digest of a stored raw blob."""
