@@ -1,0 +1,21 @@
+sp_safety_lag_days: 2
+nrt_safety_lag_hours: 6
+merra2_reanalysis_lag_days: 3
+spatial_strategy: st_dbscan
+clear_land_threshold: 0.50
+min_ipw_clear_fraction: 0.10
+modis_equiv_mdl_mw: 7.5
+st_dbscan:
+  eps_spatial_m: 1500.0
+  eps_temporal_hours: 24.0
+  min_samples: 2
+  halo_hours: 24
+frp_calibration:
+  MODIS:
+    alpha: 1.0
+    beta: 1.0
+    gamma: 0.0
+  VIIRS:
+    alpha: 1.12
+    beta: 0.96
+    gamma: 0.0

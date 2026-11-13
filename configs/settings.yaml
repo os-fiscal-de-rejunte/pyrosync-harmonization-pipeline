@@ -1,0 +1,9 @@
+env: development
+data_dir: ./data
+config_dir: ./configs
+log_level: INFO
+log_format: console
+max_http_concurrency: 8
+decoder_workers: 4
+viirs_mask_mode: gridded_1km
+fail_fast: false

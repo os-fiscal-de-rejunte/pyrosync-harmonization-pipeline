@@ -1,0 +1,113 @@
+sensors:
+  - sensor_code: MODIS_TERRA
+    sensor_family: MODIS
+    instrument: MODIS
+    satellite: Terra
+    firms_sp_source: MODIS_SP
+    firms_nrt_source: MODIS_NRT
+    ornl_product: MOD14A1
+    cmr_gridded_short_name: null
+    cmr_swath_short_name: null
+    cmr_geo_short_name: null
+    nadir_res_m: 1000
+    nadir_area_km2: 1.0
+    orbital_altitude_km: 705.0
+    mir_band_name: Band_21_22
+    tir_band_name: Band_31
+    epochs:
+      - nominal_overpass_lst: "10:30"
+        orbital_drift_flag: false
+        valid_from_date: "2000-02-24"
+        valid_to_date: "2022-03-31"
+      - nominal_overpass_lst: "09:15"
+        orbital_drift_flag: true
+        valid_from_date: "2022-04-01"
+        valid_to_date: null
+
+  - sensor_code: MODIS_AQUA
+    sensor_family: MODIS
+    instrument: MODIS
+    satellite: Aqua
+    firms_sp_source: MODIS_SP
+    firms_nrt_source: MODIS_NRT
+    ornl_product: MYD14A1
+    cmr_gridded_short_name: null
+    cmr_swath_short_name: null
+    cmr_geo_short_name: null
+    nadir_res_m: 1000
+    nadir_area_km2: 1.0
+    orbital_altitude_km: 705.0
+    mir_band_name: Band_21_22
+    tir_band_name: Band_31
+    epochs:
+      - nominal_overpass_lst: "13:30"
+        orbital_drift_flag: false
+        valid_from_date: "2002-07-04"
+        valid_to_date: "2022-08-31"
+      - nominal_overpass_lst: "14:45"
+        orbital_drift_flag: true
+        valid_from_date: "2022-09-01"
+        valid_to_date: null
+
+  - sensor_code: VIIRS_SNPP
+    sensor_family: VIIRS
+    instrument: VIIRS
+    satellite: Suomi-NPP
+    firms_sp_source: VIIRS_SNPP_SP
+    firms_nrt_source: VIIRS_SNPP_NRT
+    ornl_product: null
+    cmr_gridded_short_name: VNP14A1
+    cmr_swath_short_name: VNP14IMG
+    cmr_geo_short_name: VNP03IMG
+    nadir_res_m: 375
+    nadir_area_km2: 0.140625
+    orbital_altitude_km: 824.0
+    mir_band_name: I4
+    tir_band_name: I5
+    epochs:
+      - nominal_overpass_lst: "13:30"
+        orbital_drift_flag: false
+        valid_from_date: "2012-01-20"
+        valid_to_date: null
+
+  - sensor_code: VIIRS_NOAA20
+    sensor_family: VIIRS
+    instrument: VIIRS
+    satellite: NOAA-20
+    firms_sp_source: VIIRS_NOAA20_SP
+    firms_nrt_source: VIIRS_NOAA20_NRT
+    ornl_product: null
+    cmr_gridded_short_name: VJ114A1
+    cmr_swath_short_name: VJ114IMG
+    cmr_geo_short_name: VJ103IMG
+    nadir_res_m: 375
+    nadir_area_km2: 0.140625
+    orbital_altitude_km: 824.0
+    mir_band_name: I4
+    tir_band_name: I5
+    epochs:
+      - nominal_overpass_lst: "13:30"
+        orbital_drift_flag: false
+        valid_from_date: "2018-04-01"
+        valid_to_date: null
+
+  - sensor_code: VIIRS_NOAA21
+    sensor_family: VIIRS
+    instrument: VIIRS
+    satellite: NOAA-21
+    firms_sp_source: VIIRS_NOAA21_SP
+    firms_nrt_source: VIIRS_NOAA21_NRT
+    ornl_product: null
+    cmr_gridded_short_name: VJ214A1
+    cmr_swath_short_name: VJ214IMG
+    cmr_geo_short_name: VJ203IMG
+    nadir_res_m: 375
+    nadir_area_km2: 0.140625
+    orbital_altitude_km: 824.0
+    mir_band_name: I4
+    tir_band_name: I5
+    epochs:
+      - nominal_overpass_lst: "13:30"
+        orbital_drift_flag: false
+        valid_from_date: "2024-01-17"
+        valid_to_date: null

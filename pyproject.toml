@@ -1,11 +1,41 @@
 [project]
-name = "repo-name"
+name = "pyrosync"
 version = "0.0.0"
-requires-python = ">=3.11"
-dependencies = []
+description = "Harmonized MODIS and VIIRS active fire, meteorology, and fuel data pipeline."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "polars>=1.26,<2.0",
+    "pyarrow>=18.0",
+    "polars-h3>=0.7.1",
+    "h3>=4.1",
+    "pydantic>=2.10",
+    "pydantic-settings[yaml]>=2.7",
+    "pandera[polars]>=0.22",
+    "httpx>=0.28",
+    "tenacity>=9.0",
+    "typer>=0.15",
+    "structlog>=25.1",
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "scikit-learn>=1.6",
+    "h5py>=3.12",
+    "netCDF4>=1.7",
+    "rasterio>=1.4",
+    "pyproj>=3.7",
+    "shapely>=2.0",
+]
 
 [project.optional-dependencies]
-dev = ["ruff>=0.8", "pytest>=8", "pre-commit>=4"]
+dev = [
+    "ruff>=0.8",
+    "pytest>=8",
+    "pytest-asyncio>=0.25",
+    "respx>=0.22",
+    "mypy>=1.14",
+    "types-PyYAML>=6.0",
+    "pre-commit>=4",
+]
 
 [build-system]
 requires = ["setuptools>=69"]
@@ -16,10 +46,35 @@ where = ["src"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = ["src"]
+explicit_package_bases = true
+warn_unused_configs = true
+warn_unused_ignores = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = [
+    "h3.*",
+    "pyarrow.*",
+    "polars_h3.*",
+    "h5py.*",
+    "netCDF4.*",
+    "rasterio.*",
+    "scipy.*",
+    "sklearn.*",
+    "shapely.*",
+]
+ignore_missing_imports = true
