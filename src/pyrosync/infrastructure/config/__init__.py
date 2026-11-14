@@ -1,5 +1,6 @@
-"""Configuration settings and validated YAML manifest loaders."""
+"""Configuration settings, validated YAML manifest loaders, and DI composition root."""
 
+from pyrosync.infrastructure.config.container import PyroSyncContainer, build_container
 from pyrosync.infrastructure.config.settings import PyroSyncSettings
 from pyrosync.infrastructure.config.yaml_loader import (
     BBoxConfig,
@@ -23,6 +24,7 @@ __all__ = [
     "FrpCoeffConfig",
     "GeoJsonPolygonConfig",
     "HarmonizationConfig",
+    "PyroSyncContainer",
     "PyroSyncSettings",
     "RegionConfig",
     "RegionsManifest",
@@ -30,6 +32,7 @@ __all__ = [
     "SensorEpochConfig",
     "SensorsManifest",
     "StDbscanConfig",
+    "build_container",
     "load_harmonization_config",
     "load_regions",
     "load_sensors",

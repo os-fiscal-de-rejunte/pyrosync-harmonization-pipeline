@@ -1,0 +1,566 @@
+"""Composition root wiring PyroSync domain, application, and infrastructure adapters."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+from pydantic import SecretStr, ValidationError
+
+from pyrosync.application.coordination.async_dispatcher import AsyncDispatcher
+from pyrosync.application.coordination.partition_planner import PartitionPlanner
+from pyrosync.application.coordination.pipeline_runner import PipelineRunner
+from pyrosync.application.coordination.watermark_service import WatermarkService
+from pyrosync.application.use_cases.bronze_ingestion import BronzeIngestionUseCase
+from pyrosync.application.use_cases.gold_dimensions import GoldDimensionBuilderUseCase
+from pyrosync.application.use_cases.gold_harmonization import GoldHarmonizationUseCase
+from pyrosync.application.use_cases.silver_cleaning import SilverCleaningUseCase
+from pyrosync.application.use_cases.sp_backfill_reconciler import SpBackfillReconcilerUseCase
+from pyrosync.domain.exceptions import AuthenticationError, ConfigurationError
+from pyrosync.domain.models.entities import RegionSpec, SensorSpec
+from pyrosync.domain.ports.extractors import DataExtractorPort
+from pyrosync.domain.ports.harmonization import FireEventClusteringStrategyPort
+from pyrosync.domain.ports.repositories import (
+    MedallionDatabaseSinkPort,
+    PartitionedParquetRepositoryPort,
+)
+from pyrosync.domain.ports.transformers import SilverTransformerPort
+from pyrosync.infrastructure.auth.appeears_auth import AppeearsAuthProvider
+from pyrosync.infrastructure.auth.earthdata_auth import EarthdataRedirectAuth
+from pyrosync.infrastructure.config.settings import PyroSyncSettings
+from pyrosync.infrastructure.config.yaml_loader import (
+    HarmonizationConfig,
+    load_harmonization_config,
+    load_regions,
+    load_sensors,
+)
+from pyrosync.infrastructure.decoders.geotiff_appeears_decoder import GeoTiffAppeearsDecoder
+from pyrosync.infrastructure.decoders.hdf5_viirs_decoder import Hdf5ViirsDecoder
+from pyrosync.infrastructure.decoders.ornl_grid_decoder import OrnlGridDecoder
+from pyrosync.infrastructure.decoders.sinusoidal_proj import SinusoidalTileResolver
+from pyrosync.infrastructure.extractors.appeears_extractor import AppeearsExtractor
+from pyrosync.infrastructure.extractors.cmr_lpdaac_extractor import CmrLpDaacExtractor
+from pyrosync.infrastructure.extractors.factory import ExtractorFactory
+from pyrosync.infrastructure.extractors.firms_extractor import FirmsExtractor
+from pyrosync.infrastructure.extractors.ornl_modis_extractor import OrnlModisExtractor
+from pyrosync.infrastructure.extractors.power_extractor import PowerExtractor
+from pyrosync.infrastructure.harmonization.empirical_frp_strategy import (
+    EmpiricalPowerLawFrpStrategy,
+)
+from pyrosync.infrastructure.harmonization.h3_grid_strategy import H3HexGridStrategy
+from pyrosync.infrastructure.harmonization.sp_nrt_watermark_strategy import (
+    WatermarkSupersedingStrategy,
+)
+from pyrosync.infrastructure.harmonization.st_dbscan_strategy import (
+    STDBSCANEventStrategy,
+    UnclusteredEventStrategy,
+)
+from pyrosync.infrastructure.http.resilient_client import ResilientHttpClient
+from pyrosync.infrastructure.http.token_bucket import TokenBucketRateLimiter
+from pyrosync.infrastructure.persistence.blob_raw_store import RawBlobStore
+from pyrosync.infrastructure.persistence.parquet_repository import (
+    AtomicPartitionedParquetRepository,
+)
+from pyrosync.infrastructure.persistence.postgres_sink import (
+    MirroringPartitionedParquetRepository,
+    PostgresMedallionSink,
+)
+from pyrosync.infrastructure.persistence.quarantine_sink import QuarantineSink
+from pyrosync.infrastructure.persistence.sqlite_checkpoint_store import SqliteCheckpointStore
+from pyrosync.infrastructure.telemetry.structlog_logger import (
+    InMemoryMetricsCollector,
+    StructlogTelemetryLogger,
+    configure_structlog,
+)
+from pyrosync.infrastructure.transformers.silver_firms_transformer import SilverFirmsTransformer
+from pyrosync.infrastructure.transformers.silver_land_transformer import SilverLandTransformer
+from pyrosync.infrastructure.transformers.silver_masks_transformer import SilverMasksTransformer
+from pyrosync.infrastructure.transformers.silver_weather_transformer import SilverWeatherTransformer
+
+_OFFLINE_PLACEHOLDER_KEY = "__pyrosync_offline_unused__"
+
+
+def _resolve_settings(
+    settings: PyroSyncSettings | None,
+    *,
+    data_dir: Path | None,
+    config_dir: Path | None,
+    require_credentials: bool,
+) -> tuple[PyroSyncSettings, bool]:
+    if settings is not None:
+        raw_key = settings.firms_map_key.get_secret_value().strip()
+        has_firms = bool(raw_key and raw_key != _OFFLINE_PLACEHOLDER_KEY)
+        if require_credentials and not has_firms:
+            raise AuthenticationError(
+                "FIRMS_MAP_KEY environment variable or settings value is required for NASA "
+                "ingestion"
+            )
+        return settings, has_firms
+
+    init_kwargs: dict[str, Any] = {}
+    if data_dir is not None:
+        init_kwargs["data_dir"] = data_dir
+    if config_dir is not None:
+        init_kwargs["config_dir"] = config_dir
+
+    has_firms = True
+    try:
+        loaded = PyroSyncSettings(**init_kwargs)
+        raw_key = loaded.firms_map_key.get_secret_value().strip()
+        if not raw_key or raw_key == _OFFLINE_PLACEHOLDER_KEY:
+            has_firms = False
+    except ValidationError as exc:
+        errors = exc.errors()
+        only_missing_firms = bool(errors) and all(
+            err.get("loc") in {("firms_map_key",), ("FIRMS_MAP_KEY",)} for err in errors
+        )
+        if not only_missing_firms:
+            raise ConfigurationError(f"Invalid PyroSync runtime settings: {exc}") from exc
+        if require_credentials:
+            raise AuthenticationError(
+                "FIRMS_MAP_KEY environment variable or .env setting is required for NASA extraction"
+            ) from exc
+        try:
+            loaded = PyroSyncSettings(
+                **init_kwargs, firms_map_key=SecretStr(_OFFLINE_PLACEHOLDER_KEY)
+            )
+        except ValidationError as inner_exc:
+            raise ConfigurationError(
+                f"Invalid PyroSync runtime settings: {inner_exc}"
+            ) from inner_exc
+        has_firms = False
+
+    if require_credentials and not has_firms:
+        raise AuthenticationError(
+            "FIRMS_MAP_KEY environment variable or .env setting is required for NASA extraction"
+        )
+    return loaded, has_firms
+
+
+def _build_clustering_strategy(
+    selected_strategy: str,
+    harmonization: HarmonizationConfig,
+) -> FireEventClusteringStrategyPort:
+    if selected_strategy == "st_dbscan":
+        return STDBSCANEventStrategy(
+            eps_spatial_m=harmonization.st_dbscan.eps_spatial_m,
+            eps_temporal_hours=harmonization.st_dbscan.eps_temporal_hours,
+            min_samples=harmonization.st_dbscan.min_samples,
+        )
+    if selected_strategy in {"h3_grid", "unclustered"}:
+        return UnclusteredEventStrategy()
+    raise ConfigurationError(
+        f"Unsupported spatial_strategy={selected_strategy!r}; expected 'st_dbscan', 'h3_grid', "
+        "or 'unclustered'"
+    )
+
+
+async def _close_http_clients(clients: tuple[httpx.AsyncClient, ...]) -> None:
+    async with AsyncExitStack() as stack:
+        for client in clients:
+            stack.push_async_callback(client.aclose)
+
+
+def _cleanup_on_build_error(
+    dispatcher: AsyncDispatcher,
+    clients: tuple[httpx.AsyncClient, ...],
+    db_sink: MedallionDatabaseSinkPort | None = None,
+) -> None:
+    try:
+        if clients:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                asyncio.run(_close_http_clients(clients))
+            else:
+                loop.create_task(_close_http_clients(clients))
+    finally:
+        try:
+            if db_sink is not None:
+                db_sink.close()
+        finally:
+            dispatcher.close()
+
+
+@dataclass(slots=True)
+class PyroSyncContainer:
+    """Explicit DI container owning application use cases and I/O resource lifecycles."""
+
+    settings: PyroSyncSettings
+    harmonization: HarmonizationConfig
+    regions: tuple[RegionSpec, ...]
+    sensors: tuple[SensorSpec, ...]
+    has_firms_credentials: bool
+    logger: StructlogTelemetryLogger
+    metrics: InMemoryMetricsCollector
+    checkpoint_store: SqliteCheckpointStore
+    raw_blob_store: RawBlobStore
+    bronze_repo: PartitionedParquetRepositoryPort
+    silver_repo: PartitionedParquetRepositoryPort
+    gold_repo: PartitionedParquetRepositoryPort
+    db_sink: MedallionDatabaseSinkPort | None
+    quarantine_sink: QuarantineSink
+    extractor_factory: ExtractorFactory
+    watermark_service: WatermarkService
+    partition_planner: PartitionPlanner
+    dispatcher: AsyncDispatcher
+    bronze_ingestion: BronzeIngestionUseCase
+    silver_cleaning: SilverCleaningUseCase
+    gold_dimensions: GoldDimensionBuilderUseCase
+    gold_harmonization: GoldHarmonizationUseCase
+    sp_backfill_reconciler: SpBackfillReconcilerUseCase
+    pipeline_runner: PipelineRunner
+    _owned_http_clients: tuple[httpx.AsyncClient, ...]
+
+    async def __aenter__(self) -> PyroSyncContainer:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Closes owned HTTP clients, optional DB sink, and decoder thread pool."""
+        async with AsyncExitStack() as stack:
+            stack.callback(self.dispatcher.close)
+            if self.db_sink is not None:
+                stack.callback(self.db_sink.close)
+            for client in self._owned_http_clients:
+                stack.push_async_callback(client.aclose)
+
+
+def build_container(
+    *,
+    settings: PyroSyncSettings | None = None,
+    data_dir: Path | None = None,
+    config_dir: Path | None = None,
+    spatial_strategy: Literal["st_dbscan", "h3_grid", "unclustered"] | None = None,
+    require_credentials: bool = True,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    appeears_initial_poll_seconds: float = 15.0,
+    appeears_max_poll_seconds: float = 120.0,
+) -> PyroSyncContainer:
+    """Constructs and wires all PyroSync layers cleanly using config YAML + env settings."""
+    loaded_settings, has_firms = _resolve_settings(
+        settings,
+        data_dir=data_dir,
+        config_dir=config_dir,
+        require_credentials=require_credentials,
+    )
+    configure_structlog(
+        log_level=loaded_settings.log_level,
+        log_format=loaded_settings.log_format,
+    )
+    logger = StructlogTelemetryLogger(component="pyrosync")
+    metrics = InMemoryMetricsCollector()
+
+    regions = tuple(load_regions(loaded_settings.config_dir))
+    sensors = tuple(load_sensors(loaded_settings.config_dir))
+    harmonization = load_harmonization_config(loaded_settings.config_dir)
+
+    selected_strategy = spatial_strategy or harmonization.spatial_strategy
+    clustering_strategy = _build_clustering_strategy(selected_strategy, harmonization)
+    try:
+        viirs_coeff = harmonization.frp_calibration["VIIRS"]
+        modis_coeff = harmonization.frp_calibration["MODIS"]
+    except KeyError as exc:
+        raise ConfigurationError(f"Missing frp_calibration configuration for {exc}") from exc
+
+    checkpoint_store = SqliteCheckpointStore(loaded_settings.checkpoint_db_path)
+    raw_blob_store = RawBlobStore(loaded_settings.raw_blobs_dir)
+    local_bronze_repo = AtomicPartitionedParquetRepository(loaded_settings.bronze_dir)
+    local_silver_repo = AtomicPartitionedParquetRepository(loaded_settings.silver_dir)
+    local_gold_repo = AtomicPartitionedParquetRepository(loaded_settings.gold_dir)
+    quarantine_sink = QuarantineSink(loaded_settings.quarantine_dir)
+
+    dispatcher = AsyncDispatcher(
+        checkpoint_store=checkpoint_store,
+        logger=logger,
+        metrics=metrics,
+        max_concurrency=loaded_settings.max_http_concurrency,
+        max_workers=loaded_settings.decoder_workers,
+    )
+
+    client_kwargs: dict[str, Any] = {}
+    if http_transport is not None:
+        client_kwargs["transport"] = http_transport
+
+    created_clients: list[httpx.AsyncClient] = []
+    db_sink: MedallionDatabaseSinkPort | None = None
+    try:
+        db_url = loaded_settings.resolved_database_url
+        if db_url is not None:
+            db_sink = PostgresMedallionSink(db_url)
+        bronze_repo: PartitionedParquetRepositoryPort = (
+            MirroringPartitionedParquetRepository(local_bronze_repo, db_sink)
+            if db_sink is not None
+            else local_bronze_repo
+        )
+        silver_repo: PartitionedParquetRepositoryPort = (
+            MirroringPartitionedParquetRepository(local_silver_repo, db_sink)
+            if db_sink is not None
+            else local_silver_repo
+        )
+        gold_repo: PartitionedParquetRepositoryPort = (
+            MirroringPartitionedParquetRepository(local_gold_repo, db_sink)
+            if db_sink is not None
+            else local_gold_repo
+        )
+        base_http_client = httpx.AsyncClient(timeout=60.0, **client_kwargs)
+        created_clients.append(base_http_client)
+        earthdata_auth = EarthdataRedirectAuth(
+            token=loaded_settings.earthdata_token,
+            username=loaded_settings.earthdata_username,
+            password=loaded_settings.earthdata_password,
+        )
+        earthdata_http_client = httpx.AsyncClient(
+            auth=earthdata_auth,
+            timeout=120.0,
+            **client_kwargs,
+        )
+        created_clients.append(earthdata_http_client)
+
+        decoder_executor = dispatcher.executor
+        max_http = loaded_settings.max_http_concurrency
+
+        firms_client = ResilientHttpClient(
+            base_http_client,
+            rate_limiter=TokenBucketRateLimiter(
+                capacity=5000.0, refill_rate_per_sec=7.5, sleep_fn=sleep_fn
+            ),
+            max_concurrency=min(8, max_http),
+            max_attempts=6,
+            sleep_fn=sleep_fn,
+        )
+        power_client = ResilientHttpClient(
+            base_http_client,
+            rate_limiter=TokenBucketRateLimiter(
+                capacity=20.0, refill_rate_per_sec=3.0, sleep_fn=sleep_fn
+            ),
+            max_concurrency=min(4, max_http),
+            max_attempts=6,
+            min_wait_seconds=3.0,
+            max_wait_seconds=120.0,
+            sleep_fn=sleep_fn,
+        )
+        ornl_client = ResilientHttpClient(
+            base_http_client,
+            rate_limiter=TokenBucketRateLimiter(
+                capacity=8.0, refill_rate_per_sec=2.0, sleep_fn=sleep_fn
+            ),
+            max_concurrency=min(4, max_http),
+            max_attempts=6,
+            sleep_fn=sleep_fn,
+        )
+        cmr_search_client = ResilientHttpClient(
+            base_http_client,
+            rate_limiter=TokenBucketRateLimiter(
+                capacity=10.0, refill_rate_per_sec=5.0, sleep_fn=sleep_fn
+            ),
+            max_concurrency=min(4, max_http),
+            max_attempts=6,
+            sleep_fn=sleep_fn,
+        )
+        cmr_download_client = ResilientHttpClient(
+            earthdata_http_client,
+            rate_limiter=TokenBucketRateLimiter(
+                capacity=8.0, refill_rate_per_sec=4.0, sleep_fn=sleep_fn
+            ),
+            max_concurrency=min(4, max_http),
+            max_attempts=6,
+            sleep_fn=sleep_fn,
+        )
+        appeears_client = ResilientHttpClient(
+            base_http_client,
+            rate_limiter=TokenBucketRateLimiter(
+                capacity=4.0, refill_rate_per_sec=1.0, sleep_fn=sleep_fn
+            ),
+            max_concurrency=min(4, max_http),
+            max_attempts=6,
+            sleep_fn=sleep_fn,
+        )
+        appeears_auth = AppeearsAuthProvider(
+            loaded_settings.earthdata_username,
+            loaded_settings.earthdata_password,
+            http_client=base_http_client,
+        )
+
+        extractors_list: list[DataExtractorPort] = []
+        firms_extractor: FirmsExtractor | None = None
+        if has_firms:
+            firms_extractor = FirmsExtractor(
+                firms_client, raw_blob_store, loaded_settings.firms_map_key
+            )
+            extractors_list.append(firms_extractor)
+
+        extractors_list.extend(
+            [
+                PowerExtractor(
+                    power_client,
+                    raw_blob_store,
+                    merra2_lag_days=harmonization.merra2_reanalysis_lag_days,
+                ),
+                OrnlModisExtractor(
+                    ornl_client,
+                    raw_blob_store,
+                    OrnlGridDecoder(),
+                    executor=decoder_executor,
+                ),
+                CmrLpDaacExtractor(
+                    cmr_search_client,
+                    cmr_download_client,
+                    raw_blob_store,
+                    Hdf5ViirsDecoder(),
+                    executor=decoder_executor,
+                    mask_mode=loaded_settings.viirs_mask_mode,
+                ),
+                AppeearsExtractor(
+                    appeears_client,
+                    appeears_auth,
+                    checkpoint_store,
+                    raw_blob_store,
+                    GeoTiffAppeearsDecoder(),
+                    executor=decoder_executor,
+                    initial_poll_seconds=appeears_initial_poll_seconds,
+                    max_poll_seconds=appeears_max_poll_seconds,
+                    sleep_fn=sleep_fn,
+                    active_task_semaphore=asyncio.Semaphore(3),
+                ),
+            ]
+        )
+
+        extractor_factory = ExtractorFactory(extractors_list)
+        extractors_map = {
+            api: extractor_factory.create(api) for api in extractor_factory.supported_apis()
+        }
+
+        tile_resolver = SinusoidalTileResolver()
+        partition_planner = PartitionPlanner(
+            tile_resolver=tile_resolver,
+            merra2_lag_days=harmonization.merra2_reanalysis_lag_days,
+            cmr_mask_mode=loaded_settings.viirs_mask_mode,
+        )
+        watermark_service = WatermarkService(
+            checkpoint_store=checkpoint_store,
+            availability_port=firms_extractor,
+            sp_safety_lag_days=harmonization.sp_safety_lag_days,
+        )
+
+        bronze_ingestion = BronzeIngestionUseCase(
+            extractors=extractors_map,
+            bronze_repo=bronze_repo,
+            checkpoint_store=checkpoint_store,
+            planner=partition_planner,
+            watermark_service=watermark_service,
+            dispatcher=dispatcher,
+            logger=logger,
+            metrics=metrics,
+            regions=regions,
+            sensors=sensors,
+        )
+
+        primary_h3_res = regions[0].h3_resolution if regions else 7
+        sub_h3_res = regions[0].sub_h3_resolution if regions else 8
+        silver_transformers: dict[str, SilverTransformerPort] = {
+            "firms": SilverFirmsTransformer(),
+            "masks": SilverMasksTransformer(h3_res=primary_h3_res),
+            "weather": SilverWeatherTransformer(),
+            "land": SilverLandTransformer(),
+        }
+        silver_cleaning = SilverCleaningUseCase(
+            bronze_repo=bronze_repo,
+            silver_repo=silver_repo,
+            quarantine_sink=quarantine_sink,
+            transformers=silver_transformers,
+            logger=logger,
+            metrics=metrics,
+            regions=regions,
+        )
+
+        gold_dimensions = GoldDimensionBuilderUseCase(
+            silver_repo=silver_repo,
+            gold_repo=gold_repo,
+        )
+
+        gold_harmonization = GoldHarmonizationUseCase(
+            silver_repo=silver_repo,
+            gold_repo=gold_repo,
+            temporal_strategy=WatermarkSupersedingStrategy(),
+            spatial_grid_strategy=H3HexGridStrategy(),
+            frp_calibration_strategy=EmpiricalPowerLawFrpStrategy(
+                alpha_viirs=viirs_coeff.alpha,
+                beta_viirs=viirs_coeff.beta,
+                gamma_viirs=viirs_coeff.gamma,
+                alpha_modis=modis_coeff.alpha,
+                beta_modis=modis_coeff.beta,
+                gamma_modis=modis_coeff.gamma,
+                mdl_mw=harmonization.modis_equiv_mdl_mw,
+            ),
+            clustering_strategy=clustering_strategy,
+            h3_resolution=primary_h3_res,
+            sub_h3_resolution=sub_h3_res,
+            halo_hours=harmonization.st_dbscan.halo_hours,
+            clear_land_threshold=harmonization.clear_land_threshold,
+            min_ipw_clear_fraction=harmonization.min_ipw_clear_fraction,
+        )
+
+        sp_backfill_reconciler = SpBackfillReconcilerUseCase(
+            watermark_service=watermark_service,
+            checkpoint_store=checkpoint_store,
+            bronze_ingestion=bronze_ingestion,
+            silver_cleaning=silver_cleaning,
+            gold_dimensions=gold_dimensions,
+            gold_harmonization=gold_harmonization,
+            regions=regions,
+            sensors=sensors,
+            logger=logger,
+            metrics=metrics,
+        )
+
+        pipeline_runner = PipelineRunner(
+            gold_dimensions=gold_dimensions,
+            bronze_ingestion=bronze_ingestion,
+            silver_cleaning=silver_cleaning,
+            gold_harmonization=gold_harmonization,
+            watermark_service=watermark_service,
+            regions=regions,
+            sensors=sensors,
+            logger=logger,
+            metrics=metrics,
+        )
+
+        return PyroSyncContainer(
+            settings=loaded_settings,
+            harmonization=harmonization,
+            regions=regions,
+            sensors=sensors,
+            has_firms_credentials=has_firms,
+            logger=logger,
+            metrics=metrics,
+            checkpoint_store=checkpoint_store,
+            raw_blob_store=raw_blob_store,
+            bronze_repo=bronze_repo,
+            silver_repo=silver_repo,
+            gold_repo=gold_repo,
+            db_sink=db_sink,
+            quarantine_sink=quarantine_sink,
+            extractor_factory=extractor_factory,
+            watermark_service=watermark_service,
+            partition_planner=partition_planner,
+            dispatcher=dispatcher,
+            bronze_ingestion=bronze_ingestion,
+            silver_cleaning=silver_cleaning,
+            gold_dimensions=gold_dimensions,
+            gold_harmonization=gold_harmonization,
+            sp_backfill_reconciler=sp_backfill_reconciler,
+            pipeline_runner=pipeline_runner,
+            _owned_http_clients=tuple(created_clients),
+        )
+    except Exception:
+        _cleanup_on_build_error(dispatcher, tuple(created_clients), db_sink)
+        raise

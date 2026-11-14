@@ -59,3 +59,22 @@ class RawBlobStorePort(ABC):
     @abstractmethod
     def verify_checksum(self, uri: str, expected_sha256: str) -> bool:
         """Verifies SHA-256 digest of a stored raw blob."""
+
+
+class MedallionDatabaseSinkPort(ABC):
+    """Database synchronization port mirroring Medallion datasets into SQL storage."""
+
+    @abstractmethod
+    def sync_dataset(
+        self,
+        dataset_name: str,
+        arrow_schema: pa.Schema,
+        partition_cols: Sequence[str],
+        partition_tuples: Sequence[tuple[str | int, ...]] | None,
+        lf: pl.LazyFrame,
+    ) -> int:
+        """Replaces touched/retired partitions (or full table) and returns rows synced."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Closes underlying database connections cleanly."""

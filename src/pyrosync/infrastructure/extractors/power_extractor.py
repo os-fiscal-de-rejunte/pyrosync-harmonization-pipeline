@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import polars as pl
 
@@ -24,7 +26,16 @@ from pyrosync.infrastructure.decoders.power_json_decoder import decode_power_reg
 from pyrosync.infrastructure.http.resilient_client import ResilientHttpClient
 
 DEFAULT_POWER_BASE_URL = "https://power.larc.nasa.gov"
-POWER_PARAMETERS = "T2M,RH2M,WS10M,WD10M,PRECTOTCORR,GWETTOP,GWETROOT"
+POWER_PARAMETER_LIST: tuple[str, ...] = (
+    "T2M",
+    "RH2M",
+    "WS10M",
+    "WD10M",
+    "PRECTOTCORR",
+    "GWETTOP",
+    "GWETROOT",
+)
+POWER_PARAMETERS = ",".join(POWER_PARAMETER_LIST)
 _MERRA2_LAT_STEP = 0.5
 _MERRA2_LON_STEP = 0.625
 
@@ -215,12 +226,15 @@ class PowerExtractor(DataExtractorPort):
                 "end": effective_end.strftime("%Y%m%d"),
                 "format": "JSON",
             }
+            response = await self._http.get(
+                f"{self._base_url}{endpoint}", params=params, tokens=1.0
+            )
+            raw_content = response.content
         else:
             endpoint = "/api/temporal/daily/regional"
             west, east = _clamp_span_interval(raw_bbox.west, raw_bbox.east, -180.0, 180.0, 2.05)
             south, north = _clamp_span_interval(raw_bbox.south, raw_bbox.north, -90.0, 90.0, 2.05)
-            params = {
-                "parameters": POWER_PARAMETERS,
+            base_params: dict[str, str | float] = {
                 "community": "AG",
                 "longitude-min": round(west, 4),
                 "latitude-min": round(south, 4),
@@ -230,13 +244,13 @@ class PowerExtractor(DataExtractorPort):
                 "end": effective_end.strftime("%Y%m%d"),
                 "format": "JSON",
             }
+            raw_content = await self._fetch_regional_payload(endpoint, base_params)
 
-        response = await self._http.get(f"{self._base_url}{endpoint}", params=params, tokens=1.0)
         rel_key = (
             f"power/{region.region_id}/{window.start.isoformat()}_"
             f"{effective_end.isoformat()}_{tile_tag}_{run_id}.json"
         )
-        blob_uri, sha256 = self._raw_blob_store.put_bytes(rel_key, response.content)
+        blob_uri, sha256 = self._raw_blob_store.put_bytes(rel_key, raw_content)
         audit = IngestionAudit(
             ingestion_id=f"power-{region.region_id}-{tile_tag}-{window.start:%Y%m%d}-{run_id}",
             ingested_at_utc=datetime.now(UTC),
@@ -248,5 +262,71 @@ class PowerExtractor(DataExtractorPort):
             payload_checksum_sha256=sha256,
             raw_blob_uri=blob_uri,
         )
-        lf = decode_power_regional_geojson(response.content, audit, region_id=region.region_id)
+        lf = decode_power_regional_geojson(raw_content, audit, region_id=region.region_id)
         return lf, audit
+
+    async def _fetch_regional_payload(
+        self,
+        endpoint: str,
+        base_params: dict[str, str | float],
+    ) -> bytes:
+        """Fetches /regional one parameter at a time (NASA POWER max 1 param/req) and merges."""
+        url = f"{self._base_url}{endpoint}"
+        first_resp = await self._http.get(
+            url,
+            params={**base_params, "parameters": POWER_PARAMETER_LIST[0]},
+            tokens=1.0,
+        )
+        first_data: dict[str, Any] = json.loads(first_resp.content)
+        raw_features = first_data.get("features")
+        if not isinstance(raw_features, list) or not raw_features:
+            return first_resp.content
+
+        present: set[str] = set()
+        merged_by_coord: dict[tuple[float, float], dict[str, Any]] = {}
+        for feat in raw_features:
+            if not isinstance(feat, dict):
+                continue
+            coords = feat.get("geometry", {}).get("coordinates", [])
+            if len(coords) < 2:
+                continue
+            key = (round(float(coords[0]), 6), round(float(coords[1]), 6))
+            merged_by_coord[key] = feat
+            param_map = feat.get("properties", {}).get("parameter", {})
+            if isinstance(param_map, dict):
+                present.update(param_map.keys())
+
+        missing_params = [p for p in POWER_PARAMETER_LIST if p not in present]
+        if not missing_params:
+            return first_resp.content
+
+        for param_name in missing_params:
+            resp = await self._http.get(
+                url,
+                params={**base_params, "parameters": param_name},
+                tokens=1.0,
+            )
+            payload: dict[str, Any] = json.loads(resp.content)
+            for feat in payload.get("features", []):
+                if not isinstance(feat, dict):
+                    continue
+                coords = feat.get("geometry", {}).get("coordinates", [])
+                if len(coords) < 2:
+                    continue
+                key = (round(float(coords[0]), 6), round(float(coords[1]), 6))
+                param_map = feat.get("properties", {}).get("parameter", {})
+                if not isinstance(param_map, dict):
+                    continue
+                if key in merged_by_coord:
+                    target_params = (
+                        merged_by_coord[key]
+                        .setdefault("properties", {})
+                        .setdefault("parameter", {})
+                    )
+                    if isinstance(target_params, dict):
+                        target_params.update(param_map)
+                else:
+                    merged_by_coord[key] = feat
+
+        first_data["features"] = list(merged_by_coord.values())
+        return json.dumps(first_data).encode("utf-8")

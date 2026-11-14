@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -46,6 +46,10 @@ class PyroSyncSettings(BaseSettings):
         default="gridded_1km", alias="PYROSYNC_VIIRS_MASK_MODE"
     )
     fail_fast: bool = Field(default=False, alias="PYROSYNC_FAIL_FAST")
+    database_url: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("DATABASE_URL", "PYROSYNC_DATABASE_URL"),
+    )
 
     @classmethod
     def settings_customise_sources(
@@ -97,3 +101,10 @@ class PyroSyncSettings(BaseSettings):
     @property
     def checkpoint_db_path(self) -> Path:
         return self.data_dir / "checkpoints" / "pyrosync_state.db"
+
+    @property
+    def resolved_database_url(self) -> str | None:
+        if self.database_url is None:
+            return None
+        raw = self.database_url.get_secret_value().strip()
+        return raw if raw else None

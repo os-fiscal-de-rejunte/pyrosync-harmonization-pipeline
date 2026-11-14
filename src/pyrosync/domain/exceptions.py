@@ -37,3 +37,7 @@ class AuthenticationError(PyroSyncError):
 
 class BlobIntegrityError(PyroSyncError):
     """Raised when a raw blob fails SHA-256 verification."""
+
+
+class PersistenceError(PyroSyncError):
+    """Raised when external database or lakehouse persistence fails."""
