@@ -2,10 +2,14 @@
 
 from pyrosync.application.use_cases.bronze_ingestion import BronzeIngestionUseCase
 from pyrosync.application.use_cases.gold_dimensions import GoldDimensionBuilderUseCase
+from pyrosync.application.use_cases.gold_harmonization import GoldHarmonizationUseCase
 from pyrosync.application.use_cases.silver_cleaning import SilverCleaningUseCase
+from pyrosync.application.use_cases.sp_backfill_reconciler import SpBackfillReconcilerUseCase
 
 __all__ = [
     "BronzeIngestionUseCase",
     "GoldDimensionBuilderUseCase",
+    "GoldHarmonizationUseCase",
     "SilverCleaningUseCase",
+    "SpBackfillReconcilerUseCase",
 ]

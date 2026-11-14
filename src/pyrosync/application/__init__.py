@@ -21,7 +21,9 @@ from pyrosync.application.dto import (
 from pyrosync.application.use_cases import (
     BronzeIngestionUseCase,
     GoldDimensionBuilderUseCase,
+    GoldHarmonizationUseCase,
     SilverCleaningUseCase,
+    SpBackfillReconcilerUseCase,
 )
 
 __all__ = [
@@ -31,6 +33,7 @@ __all__ = [
     "DispatchItemResult",
     "ExecutionPlan",
     "GoldDimensionBuilderUseCase",
+    "GoldHarmonizationUseCase",
     "HarmonizeRequest",
     "IngestRequest",
     "LayerExecutionSummary",
@@ -41,6 +44,7 @@ __all__ = [
     "ReconcileSPRequest",
     "RunPipelineRequest",
     "SilverCleaningUseCase",
+    "SpBackfillReconcilerUseCase",
     "WatermarkService",
     "format_modis_julian_date",
 ]
