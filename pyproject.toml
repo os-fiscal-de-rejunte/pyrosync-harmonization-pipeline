@@ -15,6 +15,7 @@ dependencies = [
     "httpx>=0.28",
     "tenacity>=9.0",
     "typer>=0.15",
+    "rich>=13.0",
     "structlog>=25.1",
     "numpy>=2.0",
     "scipy>=1.14",
@@ -36,6 +37,9 @@ dev = [
     "types-PyYAML>=6.0",
     "pre-commit>=4",
 ]
+
+[project.scripts]
+pyrosync = "pyrosync.cli.main:app"
 
 [build-system]
 requires = ["setuptools>=69"]
