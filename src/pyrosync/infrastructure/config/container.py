@@ -63,6 +63,7 @@ from pyrosync.infrastructure.harmonization.st_dbscan_strategy import (
 from pyrosync.infrastructure.http.resilient_client import ResilientHttpClient
 from pyrosync.infrastructure.http.token_bucket import TokenBucketRateLimiter
 from pyrosync.infrastructure.persistence.blob_raw_store import RawBlobStore
+from pyrosync.infrastructure.persistence.lake_guard import validate_lake
 from pyrosync.infrastructure.persistence.parquet_repository import (
     AtomicPartitionedParquetRepository,
 )
@@ -252,6 +253,9 @@ def build_container(
         config_dir=config_dir,
         require_credentials=require_credentials,
     )
+    db_url = loaded_settings.resolved_database_url
+    if db_url is not None:
+        validate_lake(loaded_settings.data_dir, db_url)
     configure_structlog(
         log_level=loaded_settings.log_level,
         log_format=loaded_settings.log_format,
@@ -293,7 +297,6 @@ def build_container(
     created_clients: list[httpx.AsyncClient] = []
     db_sink: MedallionDatabaseSinkPort | None = None
     try:
-        db_url = loaded_settings.resolved_database_url
         if db_url is not None:
             db_sink = PostgresMedallionSink(db_url)
         bronze_repo: PartitionedParquetRepositoryPort = (

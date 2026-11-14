@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from tenacity import AsyncRetrying, RetryCallState, retry_if_exception_type, stop_after_attempt
@@ -27,6 +29,12 @@ from pyrosync.infrastructure.auth.earthdata_auth import EarthdataRedirectAuth
 _TRANSIENT_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _THROTTLE_STATUSES: frozenset[int] = frozenset({429, 503})
 _MAX_RETRY_AFTER_SECONDS = 300.0
+
+
+def safe_url(url: str) -> str:
+    parts = urlsplit(url)
+    path = re.sub(r"(/api/(?:area|data_availability)/csv/)[^/]+", r"\1[redacted]", parts.path)
+    return urlunsplit((parts.scheme, parts.hostname or "", path, "", ""))
 
 
 class _TransientHttpError(Exception):
@@ -117,6 +125,7 @@ class ResilientHttpClient:
         return float(self._fallback_wait(retry_state))
 
     def _handle_error_response(self, status_code: int, url: str, retry_after: float | None) -> None:
+        url = safe_url(url)
         if status_code in {401, 403}:
             raise AuthenticationError(f"Authentication failed ({status_code}) requesting {url}")
         if status_code in _THROTTLE_STATUSES and self._rate_limiter is not None:
@@ -142,6 +151,7 @@ class ResilientHttpClient:
         )
 
     def _translate_exhausted_error(self, exc: Exception, url: str) -> PyroSyncError:
+        url = safe_url(url)
         if isinstance(exc, _TransientHttpError):
             if exc.status_code == 429:
                 return RateLimitExceededError(
@@ -151,7 +161,7 @@ class ResilientHttpClient:
                 f"HTTP {exc.status_code} persisted after {self._max_attempts} attempts: {url}"
             )
         return PyroSyncError(
-            f"HTTP transport failure after {self._max_attempts} attempts for {url}: {exc}"
+            f"HTTP transport failure after {self._max_attempts} attempts for {url}: {type(exc).__name__}"
         )
 
     async def request(
@@ -181,8 +191,8 @@ class ResilientHttpClient:
         except AuthenticationError:
             raise
         except (_TransientHttpError, httpx.TransportError, httpx.TimeoutException) as exc:
-            raise self._translate_exhausted_error(exc, url) from exc
-        raise PyroSyncError(f"Unexpected retry exit requesting {url}")
+            raise self._translate_exhausted_error(exc, url) from None
+        raise PyroSyncError(f"Unexpected retry exit requesting {safe_url(url)}")
 
     async def get(self, url: str, *, tokens: float = 1.0, **kwargs: Any) -> httpx.Response:
         return await self.request("GET", url, tokens=tokens, **kwargs)
@@ -233,5 +243,5 @@ class ResilientHttpClient:
         except AuthenticationError:
             raise
         except (_TransientHttpError, httpx.TransportError, httpx.TimeoutException) as exc:
-            raise self._translate_exhausted_error(exc, url) from exc
-        raise PyroSyncError(f"Unexpected retry exit streaming {url}")
+            raise self._translate_exhausted_error(exc, url) from None
+        raise PyroSyncError(f"Unexpected retry exit streaming {safe_url(url)}")

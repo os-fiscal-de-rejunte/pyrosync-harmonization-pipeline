@@ -1,0 +1,12 @@
+numpy==1.26.4
+pandas==2.2.3
+scikit-learn==1.4.2
+joblib==1.5.1
+scipy==1.16.0
+pyarrow>=14,<24
+requests>=2.31,<3
+python-dotenv>=1,<2
+netCDF4>=1.6,<2
+shapely==2.2.0
+xgboost==3.2.0
+pyhdf>=0.11,<1

@@ -110,6 +110,13 @@ MEDALLION_DATASET_SPECS: dict[str, MedallionDatasetSpec] = {
     ),
 }
 
+DIMENSION_KEYS = {
+    "dim_date": "date_key",
+    "dim_merra2_grid": "merra2_cell_key",
+    "dim_sensor": "sensor_key",
+    "dim_observation_mask": "obs_mask_key",
+}
+
 
 def redact_dsn(dsn: str) -> str:
     """Masks passwords inside URI or keyword-style PostgreSQL connection strings."""
@@ -244,19 +251,12 @@ class PostgresMedallionSink(MedallionDatabaseSinkPort):
     ) -> None:
         if (db_schema, dataset_name) in self._ensured_tables:
             return
-        cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(db_schema)))
-        cur.execute(build_create_table_sql(db_schema, dataset_name, arrow_schema))
-        if partition_cols:
-            idx_name = f"idx_{db_schema}_{dataset_name}_part"
-            idx_cols = sql.SQL(", ").join(sql.Identifier(col) for col in partition_cols)
-            cur.execute(
-                sql.SQL("CREATE INDEX IF NOT EXISTS {} ON {}.{} ({})").format(
-                    sql.Identifier(idx_name),
-                    sql.Identifier(db_schema),
-                    sql.Identifier(dataset_name),
-                    idx_cols,
-                )
+        col_ids = sql.SQL(", ").join(sql.Identifier(name) for name in arrow_schema.names)
+        cur.execute(
+            sql.SQL("SELECT {} FROM {}.{} LIMIT 0").format(
+                col_ids, sql.Identifier(db_schema), sql.Identifier(dataset_name)
             )
+        )
 
     def _sync_once(
         self,
@@ -272,12 +272,18 @@ class PostgresMedallionSink(MedallionDatabaseSinkPort):
         try:
             with conn.cursor() as cur:
                 self._ensure_table(cur, db_schema, dataset_name, arrow_schema, partition_cols)
-                if not partition_cols or partition_tuples is None:
-                    cur.execute(
-                        sql.SQL("TRUNCATE TABLE {}.{}").format(
-                            sql.Identifier(db_schema), sql.Identifier(dataset_name)
+                if not partition_cols:
+                    key = DIMENSION_KEYS[dataset_name]
+                    values = df.get_column(key).unique().to_list()
+                    if values:
+                        cur.execute(
+                            sql.SQL("DELETE FROM {}.{} WHERE {} = ANY(%s)").format(
+                                sql.Identifier(db_schema),
+                                sql.Identifier(dataset_name),
+                                sql.Identifier(key),
+                            ),
+                            (values,),
                         )
-                    )
                 else:
                     where_sql = sql.SQL(" AND ").join(
                         sql.SQL("{} = %s").format(sql.Identifier(col)) for col in partition_cols
@@ -327,12 +333,18 @@ class PostgresMedallionSink(MedallionDatabaseSinkPort):
         partition_tuples: Sequence[tuple[str | int, ...]] | None,
         lf: pl.LazyFrame,
     ) -> int:
-        """Replaces touched partitions (or truncates unpartitioned tables) and streams COPY rows."""
+        """Replaces touched partitions and upserts conformed dimensions without truncation."""
         spec = MEDALLION_DATASET_SPECS.get(dataset_name)
         if spec is None:
             raise ConfigurationError(
                 f"Unknown Medallion dataset {dataset_name!r} for Postgres sync"
             )
+        if tuple(partition_cols) != spec.partition_cols:
+            raise ConfigurationError(f"Invalid partition columns for {dataset_name}")
+        if partition_cols and partition_tuples is None:
+            raise ConfigurationError(f"Explicit partitions are required for {dataset_name}")
+        if not partition_cols and dataset_name not in DIMENSION_KEYS:
+            raise ConfigurationError(f"Unknown dimension key for {dataset_name}")
         if partition_cols and partition_tuples is not None and len(partition_tuples) == 0:
             return 0
 
@@ -443,11 +455,14 @@ def sync_layer_from_repository(
         if lf.limit(1).collect(engine="streaming").is_empty():
             synced[dataset_name] = 0
             continue
+        partitions = None
+        if spec.partition_cols:
+            partitions = list(lf.select(spec.partition_cols).unique().collect().iter_rows())
         synced[dataset_name] = db_sink.sync_dataset(
             dataset_name=dataset_name,
             arrow_schema=spec.arrow_schema,
             partition_cols=spec.partition_cols,
-            partition_tuples=None,
+            partition_tuples=partitions,
             lf=lf,
         )
     return synced

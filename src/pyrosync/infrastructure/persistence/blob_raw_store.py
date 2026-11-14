@@ -75,7 +75,7 @@ class RawBlobStore(RawBlobStorePort):
         dest = self._resolve_safe_path(relative_key)
         dest.parent.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256(data).hexdigest()
-        tmp_path = dest.parent / f".tmp_{uuid.uuid4().hex}_{dest.name}"
+        tmp_path = dest.parent / f".tmp_{uuid.uuid4().hex}"
         try:
             tmp_path.write_bytes(data)
             os.replace(tmp_path, dest)
@@ -90,7 +90,7 @@ class RawBlobStore(RawBlobStorePort):
         dest = self._resolve_safe_path(relative_key)
         dest.parent.mkdir(parents=True, exist_ok=True)
         hasher = hashlib.sha256()
-        tmp_path = dest.parent / f".tmp_{uuid.uuid4().hex}_{dest.name}"
+        tmp_path = dest.parent / f".tmp_{uuid.uuid4().hex}"
         try:
             with src_path.open("rb") as src_f, tmp_path.open("wb") as dst_f:
                 while chunk := src_f.read(_CHUNK_SIZE):

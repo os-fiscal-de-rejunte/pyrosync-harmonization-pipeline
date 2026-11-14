@@ -1,5 +1,8 @@
 # Secrets
 .env
+storage/
+.model-venv/
+.uv-python/
 *.pem
 
 # Local lakehouse data (only data/sample/** is tracked)

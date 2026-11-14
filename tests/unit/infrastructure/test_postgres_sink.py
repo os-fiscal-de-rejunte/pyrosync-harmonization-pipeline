@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -25,10 +26,11 @@ from pyrosync.domain.contracts.arrow_schemas import (
     SILVER_WEATHER_ARROW_SCHEMA,
     arrow_schema_to_polars,
 )
-from pyrosync.domain.exceptions import PersistenceError
+from pyrosync.domain.exceptions import ConfigurationError, PersistenceError
 from pyrosync.domain.ports.repositories import MedallionDatabaseSinkPort
 from pyrosync.infrastructure.config.container import build_container
 from pyrosync.infrastructure.config.settings import PyroSyncSettings
+from pyrosync.infrastructure.persistence.lake_guard import MARKER, database_id
 from pyrosync.infrastructure.persistence.parquet_repository import (
     AtomicPartitionedParquetRepository,
 )
@@ -256,8 +258,11 @@ def test_postgres_sink_partition_delete_copy_truncate_and_neon_reconnect() -> No
     live_conn = created_conns[1]
     assert live_conn.committed == 1
     assert any(
-        sql_txt == 'TRUNCATE TABLE "gold"."dim_merra2_grid"' for sql_txt, _ in live_conn.executed
+        sql_txt == 'DELETE FROM "gold"."dim_merra2_grid" WHERE "merra2_cell_key" = ANY(%s)'
+        and params == ([101],)
+        for sql_txt, params in live_conn.executed
     )
+    assert all("TRUNCATE" not in statement for statement, _ in live_conn.executed)
     assert live_conn.copied[0][1] == [(101, -9.0, -45.625, "0.5x0.625")]
 
     # Partitioned write: deletes touched tuples, copies matching rows in batches
@@ -343,6 +348,15 @@ def test_postgres_sink_partition_delete_copy_truncate_and_neon_reconnect() -> No
     assert len(delete_calls) == 1
     assert delete_calls[0][1] == [("cerrado", 2025, 9)]
     assert len(live_conn.copied[1][1]) == 1
+
+    with pytest.raises(ConfigurationError):
+        sink.sync_dataset(
+            "bronze_firms_hotspots",
+            BRONZE_FIRMS_ARROW_SCHEMA,
+            ("region_id", "year", "month"),
+            None,
+            firms_lf,
+        )
 
     # Retired 0-row partition still executes DELETE without opening COPY
     synced_empty = sink.sync_dataset(
@@ -556,6 +570,10 @@ def test_container_and_sync_db_cli_missing_and_mocked_database_url(
 
     monkeypatch.setattr(psycopg, "connect", _fake_pg_connect)
     monkeypatch.setenv("DATABASE_URL", "postgresql://neon:supersecret@ep-test.neon.tech/neondb")
+    (lake_dir / MARKER).write_text(
+        json.dumps({"version": 1, "database_id": database_id("postgresql://neon:supersecret@ep-test.neon.tech/neondb")}),
+        encoding="utf-8",
+    )
 
     container = build_container(data_dir=lake_dir, config_dir=cfg_dir, require_credentials=False)
     try:

@@ -16,6 +16,21 @@ from pyrosync.domain.models.value_objects import BoundingBox
 from pyrosync.infrastructure.decoders.sinusoidal_proj import R_EARTH_M
 
 
+@pytest.fixture(autouse=True)
+def isolated_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    for name in (
+        "DATABASE_URL",
+        "PYROSYNC_DATABASE_URL",
+        "FIRMS_MAP_KEY",
+        "EARTHDATA_TOKEN",
+        "EARTHDATA_USERNAME",
+        "EARTHDATA_PASSWORD",
+        "BANCO",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def repo_root() -> Path:
     """Returns the repository root directory."""

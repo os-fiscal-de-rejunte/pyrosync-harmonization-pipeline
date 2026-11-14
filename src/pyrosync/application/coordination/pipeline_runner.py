@@ -98,6 +98,17 @@ class PipelineRunner:
             today=today,
         )
 
+        if bronze_summary.units_failed or bronze_summary.errors:
+            return PipelineRunReport(
+                run_id=run_id,
+                started_at_utc=started_at,
+                finished_at_utc=datetime.now(UTC),
+                bronze=bronze_summary,
+                silver=LayerExecutionSummary(layer="silver"),
+                gold=LayerExecutionSummary(layer="gold"),
+                errors=bronze_summary.errors,
+            )
+
         # 3. Silver cleaning & quarantine routing
         silver_summary = self._silver.execute(
             CleanRequest(
@@ -107,6 +118,17 @@ class PipelineRunner:
                 run_id=run_id,
             )
         )
+
+        if silver_summary.units_failed or silver_summary.errors:
+            return PipelineRunReport(
+                run_id=run_id,
+                started_at_utc=started_at,
+                finished_at_utc=datetime.now(UTC),
+                bronze=bronze_summary,
+                silver=silver_summary,
+                gold=LayerExecutionSummary(layer="gold"),
+                errors=silver_summary.errors,
+            )
 
         # 4. Gold partition dimensions & Star/Snowflake harmonization
         gold_t0 = time.perf_counter()

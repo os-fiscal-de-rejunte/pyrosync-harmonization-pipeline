@@ -1376,6 +1376,8 @@ async def test_reconciler_failure_does_not_advance_sp_watermark_and_runner_handl
         )
         assert partial_report.succeeded is False
         assert partial_report.bronze.units_failed >= 1
+        assert partial_report.silver.units_succeeded == 0
+        assert partial_report.gold.units_succeeded == 0
 
         # 2. Succeed on 09-01..05, verify cutoff date filtering, then fail Silver in reconciler
         ok_report = await runner.run(
