@@ -18,7 +18,11 @@ from pyrosync.application.dto import (
     ReconcileSPRequest,
     RunPipelineRequest,
 )
-from pyrosync.application.use_cases import BronzeIngestionUseCase, SilverCleaningUseCase
+from pyrosync.application.use_cases import (
+    BronzeIngestionUseCase,
+    GoldDimensionBuilderUseCase,
+    SilverCleaningUseCase,
+)
 
 __all__ = [
     "AsyncDispatcher",
@@ -26,6 +30,7 @@ __all__ = [
     "CleanRequest",
     "DispatchItemResult",
     "ExecutionPlan",
+    "GoldDimensionBuilderUseCase",
     "HarmonizeRequest",
     "IngestRequest",
     "LayerExecutionSummary",
