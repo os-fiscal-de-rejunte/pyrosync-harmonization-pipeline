@@ -1,0 +1,312 @@
+"""NASA AppEEARS async area task extractor with SQLite WAL task recovery and /bundle decode."""
+
+from __future__ import annotations
+
+import asyncio
+import tempfile
+from collections.abc import Awaitable, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, TypeVar
+
+import polars as pl
+from shapely.geometry import shape
+
+from pyrosync.domain.contracts.arrow_schemas import BRONZE_APPEEARS_ARROW_SCHEMA
+from pyrosync.domain.exceptions import AuthenticationError, ConfigurationError, PyroSyncError
+from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.enums import ProcessingTier, SourceAPI
+from pyrosync.domain.models.value_objects import DateWindow, IngestionAudit, SpatialTile
+from pyrosync.domain.ports.auth import AuthProviderPort
+from pyrosync.domain.ports.checkpoints import CheckpointStorePort
+from pyrosync.domain.ports.extractors import DataExtractorPort
+from pyrosync.domain.ports.repositories import RawBlobStorePort
+from pyrosync.infrastructure.decoders._common import empty_bronze_lazyframe
+from pyrosync.infrastructure.decoders.geotiff_appeears_decoder import GeoTiffAppeearsDecoder
+from pyrosync.infrastructure.http.resilient_client import ResilientHttpClient
+
+DEFAULT_APPEEARS_BASE_URL = "https://appeears.earthdatacloud.nasa.gov/api"
+_DEFAULT_LAYERS_BY_PRODUCT: dict[str, tuple[str, ...]] = {
+    "MCD12Q1.061": ("LC_Type1",),
+    "MOD13Q1.061": ("_250m_16_days_NDVI", "_250m_16_days_EVI", "_250m_16_days_VI_Quality"),
+    "MYD13Q1.061": ("_250m_16_days_NDVI", "_250m_16_days_EVI", "_250m_16_days_VI_Quality"),
+    "VNP13A1.002": ("_500m_16_days_NDVI", "_500m_16_days_EVI", "_500m_16_days_VI_Quality"),
+    "MOD44B.061": ("Percent_Tree_Cover",),
+    "NASADEM_HGT.001": ("NASADEM_HGT",),
+}
+_TERMINAL_FAILURE_STATUSES = frozenset({"error", "expired", "failed"})
+_T = TypeVar("_T")
+
+
+def _validated_epsg4326_polygon(region: RegionSpec) -> dict[str, Any]:
+    if region.geojson_polygon is not None:
+        raw_coords = region.geojson_polygon.get("coordinates")
+        if not isinstance(raw_coords, list) or not raw_coords:
+            raise ConfigurationError(
+                f"Region {region.region_id!r} geojson_polygon missing coordinates"
+            )
+        for ring in raw_coords:
+            if not isinstance(ring, list) or len(ring) < 4 or ring[0] != ring[-1]:
+                raise ConfigurationError(
+                    f"Region {region.region_id!r} AOI polygon ring must be closed (EPSG:4326)"
+                )
+        geom = shape(region.geojson_polygon)
+        if not geom.is_valid:
+            raise ConfigurationError(f"Region {region.region_id!r} GeoJSON polygon is invalid")
+        return region.geojson_polygon
+
+    b = region.bbox
+    return {
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [b.west, b.south],
+                [b.east, b.south],
+                [b.east, b.north],
+                [b.west, b.north],
+                [b.west, b.south],
+            ]
+        ],
+    }
+
+
+class AppeearsExtractor(DataExtractorPort):
+    """Submits, persists, polls, and decodes AppEEARS GeoTIFF area bundles."""
+
+    def __init__(
+        self,
+        http_client: ResilientHttpClient,
+        auth_provider: AuthProviderPort,
+        checkpoint_store: CheckpointStorePort,
+        raw_blob_store: RawBlobStorePort,
+        decoder: GeoTiffAppeearsDecoder,
+        *,
+        executor: ThreadPoolExecutor | None = None,
+        base_url: str = DEFAULT_APPEEARS_BASE_URL,
+        layers_by_product: dict[str, Sequence[str]] | None = None,
+        projection: str = "geographic",
+        initial_poll_seconds: float = 15.0,
+        max_poll_seconds: float = 120.0,
+        max_poll_attempts: int = 120,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        active_task_semaphore: asyncio.Semaphore | None = None,
+    ) -> None:
+        self._http = http_client
+        self._auth = auth_provider
+        self._checkpoints = checkpoint_store
+        self._raw_blob_store = raw_blob_store
+        self._decoder = decoder
+        self._executor = executor
+        self._base_url = base_url.rstrip("/")
+        self._layers_by_product = layers_by_product or _DEFAULT_LAYERS_BY_PRODUCT
+        self._projection = projection
+        self._initial_poll_seconds = initial_poll_seconds
+        self._max_poll_seconds = max_poll_seconds
+        self._max_poll_attempts = max_poll_attempts
+        self._sleep_fn = sleep_fn
+        self._active_task_semaphore = active_task_semaphore
+
+    @property
+    def source_api(self) -> SourceAPI:
+        return SourceAPI.APPEEARS
+
+    async def _with_auth_retry(
+        self,
+        op: Callable[[dict[str, str]], Awaitable[_T]],
+    ) -> _T:
+        """Executes an AppEEARS HTTP operation, refreshing the bearer token once on HTTP 401."""
+        headers = await self._auth.get_headers()
+        try:
+            return await op(headers)
+        except AuthenticationError as exc:
+            if "(401)" not in str(exc):
+                raise
+            await self._auth.refresh()
+            return await op(await self._auth.get_headers())
+
+    async def _poll_until_done(
+        self,
+        task_name: str,
+        task_id: str,
+        region_id: str,
+        product: str,
+        date_window_str: str,
+    ) -> None:
+        delay = self._initial_poll_seconds
+        for _attempt in range(self._max_poll_attempts):
+            status_resp = await self._with_auth_retry(
+                lambda hdrs: self._http.get(
+                    f"{self._base_url}/task/{task_id}",
+                    headers=hdrs,
+                    tokens=1.0,
+                )
+            )
+            status = str(status_resp.json().get("status", "")).strip().lower()
+            if status == "done":
+                self._checkpoints.save_appeears_task(
+                    task_name, task_id, region_id, product, date_window_str, "done"
+                )
+                return
+            if status in _TERMINAL_FAILURE_STATUSES:
+                self._checkpoints.save_appeears_task(
+                    task_name, task_id, region_id, product, date_window_str, status
+                )
+                raise PyroSyncError(f"AppEEARS task {task_id} ended with status {status!r}")
+            self._checkpoints.save_appeears_task(
+                task_name, task_id, region_id, product, date_window_str, status or "processing"
+            )
+            await self._sleep_fn(delay)
+            delay = min(self._max_poll_seconds, delay * 2.0)
+
+        raise PyroSyncError(
+            f"AppEEARS task {task_id} timed out after {self._max_poll_attempts} poll attempts"
+        )
+
+    async def extract_partition(
+        self,
+        region: RegionSpec,
+        window: DateWindow,
+        tile: SpatialTile | None,
+        product: str,
+        tier: ProcessingTier,
+        run_id: str,
+    ) -> tuple[pl.LazyFrame, IngestionAudit]:
+        geo_polygon = _validated_epsg4326_polygon(region)
+        date_window_str = f"{window.start.isoformat()}..{window.end.isoformat()}"
+        partition_key = f"region_id={region.region_id}/year={window.start.year}"
+        task_name = f"{region.region_id}__{product}__{window.start:%Y%m%d}_{window.end:%Y%m%d}"
+        resolved_layers = list(self._layers_by_product.get(product, (product.split(".", 1)[0],)))
+
+        async def _submit_and_poll() -> str:
+            existing = self._checkpoints.get_appeears_task(task_name)
+            if (
+                existing is not None
+                and existing[1].strip().lower() not in _TERMINAL_FAILURE_STATUSES
+            ):
+                task_id = existing[0]
+            else:
+                submit_payload = {
+                    "task_type": "area",
+                    "task_name": task_name,
+                    "params": {
+                        "dates": [
+                            {
+                                "startDate": window.start.strftime("%m-%d-%Y"),
+                                "endDate": window.end.strftime("%m-%d-%Y"),
+                            }
+                        ],
+                        "layers": [{"product": product, "layer": lyr} for lyr in resolved_layers],
+                        "output": {
+                            "format": {"type": "geotiff"},
+                            "projection": self._projection,
+                        },
+                        "geo": {
+                            "type": "FeatureCollection",
+                            "features": [
+                                {"type": "Feature", "geometry": geo_polygon, "properties": {}}
+                            ],
+                        },
+                    },
+                }
+                submit_resp = await self._with_auth_retry(
+                    lambda hdrs: self._http.post(
+                        f"{self._base_url}/task",
+                        json=submit_payload,
+                        headers=hdrs,
+                        tokens=1.0,
+                    )
+                )
+                task_id = str(submit_resp.json()["task_id"])
+                # Persist task_id immediately before polling so crashes never re-submit duplicates
+                self._checkpoints.save_appeears_task(
+                    task_name, task_id, region.region_id, product, date_window_str, "submitted"
+                )
+
+            await self._poll_until_done(
+                task_name, task_id, region.region_id, product, date_window_str
+            )
+            return task_id
+
+        if self._active_task_semaphore is not None:
+            async with self._active_task_semaphore:
+                task_id = await _submit_and_poll()
+        else:
+            task_id = await _submit_and_poll()
+
+        bundle_resp = await self._with_auth_retry(
+            lambda hdrs: self._http.get(
+                f"{self._base_url}/bundle/{task_id}", headers=hdrs, tokens=1.0
+            )
+        )
+        raw_files = bundle_resp.json().get("files", [])
+        tif_entries = [
+            f
+            for f in raw_files
+            if isinstance(f, dict)
+            and str(f.get("file_name", "")).lower().endswith((".tif", ".tiff"))
+        ]
+
+        empty_audit = IngestionAudit(
+            ingestion_id=f"appeears-{task_id}-{run_id}",
+            ingested_at_utc=datetime.now(UTC),
+            source_api=SourceAPI.APPEEARS,
+            source_endpoint=f"/bundle/{task_id}",
+            source_product=product,
+            processing_tier=tier,
+            partition_key=partition_key,
+            payload_checksum_sha256="0" * 64,
+            raw_blob_uri=None,
+        )
+        if not tif_entries:
+            return empty_bronze_lazyframe(BRONZE_APPEEARS_ARROW_SCHEMA), empty_audit
+
+        loop = asyncio.get_running_loop()
+        lfs: list[pl.LazyFrame] = []
+        last_audit = empty_audit
+
+        with tempfile.TemporaryDirectory(prefix="pyrosync_appeears_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            for entry in tif_entries:
+                file_id = str(entry["file_id"])
+                file_name = Path(str(entry["file_name"])).name
+                local_tif = tmp_dir / file_name
+
+                async def _download_tif(
+                    hdrs: dict[str, str],
+                    fid: str = file_id,
+                    dst: Path = local_tif,
+                ) -> tuple[Path, str]:
+                    return await self._http.stream_to_file(
+                        f"{self._base_url}/bundle/{task_id}/{fid}",
+                        dst,
+                        headers=hdrs,
+                        tokens=1.0,
+                    )
+
+                _, dl_sha = await self._with_auth_retry(_download_tif)
+                rel_key = f"appeears/{region.region_id}/{product}/{task_id}/{file_name}"
+                blob_uri, stored_sha = self._raw_blob_store.put_file(rel_key, local_tif)
+                last_audit = IngestionAudit(
+                    ingestion_id=f"appeears-{task_id}-{file_id}-{run_id}",
+                    ingested_at_utc=datetime.now(UTC),
+                    source_api=SourceAPI.APPEEARS,
+                    source_endpoint=f"/bundle/{task_id}/{file_id}",
+                    source_product=product,
+                    processing_tier=tier,
+                    partition_key=partition_key,
+                    payload_checksum_sha256=stored_sha or dl_sha,
+                    raw_blob_uri=blob_uri,
+                )
+                decoded = await loop.run_in_executor(
+                    self._executor,
+                    self._decoder.decode_file,
+                    local_tif,
+                    region,
+                    product,
+                    last_audit,
+                )
+                lfs.append(decoded)
+
+        combined = pl.concat(lfs, how="vertical") if len(lfs) > 1 else lfs[0]
+        return combined, last_audit
