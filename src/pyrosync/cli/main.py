@@ -29,6 +29,7 @@ from pyrosync.application.dto.results import (
 from pyrosync.domain.exceptions import ConfigurationError, PyroSyncError
 from pyrosync.domain.models.enums import SensorFamily, SourceAPI
 from pyrosync.infrastructure.config.container import PyroSyncContainer, build_container
+from pyrosync.infrastructure.persistence.postgres_sink import sync_layer_from_repository
 
 app = typer.Typer(
     name="pyrosync",
@@ -516,6 +517,72 @@ def inspect_watermarks(
                     else "-",
                     wm.updated_at_utc.isoformat() if wm else "-",
                 )
+        _console.print(table)
+        return 0
+
+    _execute_cli(
+        _run_with_container(
+            data_dir=data_dir,
+            config_dir=config_dir,
+            require_credentials=False,
+            spatial_strategy=None,
+            fn=_action,
+        )
+    )
+
+
+def _resolve_sync_layers(raw_layer: str) -> tuple[Literal["bronze", "silver", "gold"], ...]:
+    normalized = raw_layer.strip().lower()
+    if normalized == "all":
+        return ("bronze", "silver", "gold")
+    if normalized == "bronze":
+        return ("bronze",)
+    if normalized == "silver":
+        return ("silver",)
+    if normalized == "gold":
+        return ("gold",)
+    raise typer.BadParameter(
+        f"Unsupported --layer={raw_layer!r}; choose 'bronze', 'silver', 'gold', or 'all'"
+    )
+
+
+@app.command("sync-db")
+def sync_db(
+    layer: Annotated[
+        str,
+        typer.Option(
+            "--layer", help="Medallion layer to sync: 'bronze', 'silver', 'gold', or 'all'."
+        ),
+    ] = "all",
+    data_dir: Annotated[
+        Path | None, typer.Option("--data-dir", help="Override lakehouse root directory.")
+    ] = None,
+    config_dir: Annotated[
+        Path | None, typer.Option("--config-dir", help="Override YAML configs directory.")
+    ] = None,
+) -> None:
+    """Synchronizes local Bronze, Silver, and Gold Parquet datasets to PostgreSQL."""
+    target_layers = _resolve_sync_layers(layer)
+
+    async def _action(container: PyroSyncContainer) -> int:
+        if container.db_sink is None:
+            raise ConfigurationError(
+                "DATABASE_URL environment variable or .env setting is required for sync-db"
+            )
+        repos = {
+            "bronze": container.bronze_repo,
+            "silver": container.silver_repo,
+            "gold": container.gold_repo,
+        }
+        table = Table(title="PyroSync PostgreSQL Sync Summary", box=box.SIMPLE)
+        table.add_column("Layer")
+        table.add_column("Dataset")
+        table.add_column("Rows Synced", justify="right")
+
+        for layer_name in target_layers:
+            counts = sync_layer_from_repository(layer_name, repos[layer_name], container.db_sink)
+            for ds_name, count in counts.items():
+                table.add_row(layer_name, ds_name, str(count))
         _console.print(table)
         return 0
 

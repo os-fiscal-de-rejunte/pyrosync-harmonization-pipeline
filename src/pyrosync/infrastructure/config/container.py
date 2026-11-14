@@ -25,6 +25,10 @@ from pyrosync.domain.exceptions import AuthenticationError, ConfigurationError
 from pyrosync.domain.models.entities import RegionSpec, SensorSpec
 from pyrosync.domain.ports.extractors import DataExtractorPort
 from pyrosync.domain.ports.harmonization import FireEventClusteringStrategyPort
+from pyrosync.domain.ports.repositories import (
+    MedallionDatabaseSinkPort,
+    PartitionedParquetRepositoryPort,
+)
 from pyrosync.domain.ports.transformers import SilverTransformerPort
 from pyrosync.infrastructure.auth.appeears_auth import AppeearsAuthProvider
 from pyrosync.infrastructure.auth.earthdata_auth import EarthdataRedirectAuth
@@ -61,6 +65,10 @@ from pyrosync.infrastructure.http.token_bucket import TokenBucketRateLimiter
 from pyrosync.infrastructure.persistence.blob_raw_store import RawBlobStore
 from pyrosync.infrastructure.persistence.parquet_repository import (
     AtomicPartitionedParquetRepository,
+)
+from pyrosync.infrastructure.persistence.postgres_sink import (
+    MirroringPartitionedParquetRepository,
+    PostgresMedallionSink,
 )
 from pyrosync.infrastructure.persistence.quarantine_sink import QuarantineSink
 from pyrosync.infrastructure.persistence.sqlite_checkpoint_store import SqliteCheckpointStore
@@ -161,6 +169,7 @@ async def _close_http_clients(clients: tuple[httpx.AsyncClient, ...]) -> None:
 def _cleanup_on_build_error(
     dispatcher: AsyncDispatcher,
     clients: tuple[httpx.AsyncClient, ...],
+    db_sink: MedallionDatabaseSinkPort | None = None,
 ) -> None:
     try:
         if clients:
@@ -171,7 +180,11 @@ def _cleanup_on_build_error(
             else:
                 loop.create_task(_close_http_clients(clients))
     finally:
-        dispatcher.close()
+        try:
+            if db_sink is not None:
+                db_sink.close()
+        finally:
+            dispatcher.close()
 
 
 @dataclass(slots=True)
@@ -187,9 +200,10 @@ class PyroSyncContainer:
     metrics: InMemoryMetricsCollector
     checkpoint_store: SqliteCheckpointStore
     raw_blob_store: RawBlobStore
-    bronze_repo: AtomicPartitionedParquetRepository
-    silver_repo: AtomicPartitionedParquetRepository
-    gold_repo: AtomicPartitionedParquetRepository
+    bronze_repo: PartitionedParquetRepositoryPort
+    silver_repo: PartitionedParquetRepositoryPort
+    gold_repo: PartitionedParquetRepositoryPort
+    db_sink: MedallionDatabaseSinkPort | None
     quarantine_sink: QuarantineSink
     extractor_factory: ExtractorFactory
     watermark_service: WatermarkService
@@ -210,9 +224,11 @@ class PyroSyncContainer:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Closes owned async HTTP clients and shuts down the decoder thread pool."""
+        """Closes owned HTTP clients, optional DB sink, and decoder thread pool."""
         async with AsyncExitStack() as stack:
             stack.callback(self.dispatcher.close)
+            if self.db_sink is not None:
+                stack.callback(self.db_sink.close)
             for client in self._owned_http_clients:
                 stack.push_async_callback(client.aclose)
 
@@ -257,9 +273,9 @@ def build_container(
 
     checkpoint_store = SqliteCheckpointStore(loaded_settings.checkpoint_db_path)
     raw_blob_store = RawBlobStore(loaded_settings.raw_blobs_dir)
-    bronze_repo = AtomicPartitionedParquetRepository(loaded_settings.bronze_dir)
-    silver_repo = AtomicPartitionedParquetRepository(loaded_settings.silver_dir)
-    gold_repo = AtomicPartitionedParquetRepository(loaded_settings.gold_dir)
+    local_bronze_repo = AtomicPartitionedParquetRepository(loaded_settings.bronze_dir)
+    local_silver_repo = AtomicPartitionedParquetRepository(loaded_settings.silver_dir)
+    local_gold_repo = AtomicPartitionedParquetRepository(loaded_settings.gold_dir)
     quarantine_sink = QuarantineSink(loaded_settings.quarantine_dir)
 
     dispatcher = AsyncDispatcher(
@@ -275,7 +291,26 @@ def build_container(
         client_kwargs["transport"] = http_transport
 
     created_clients: list[httpx.AsyncClient] = []
+    db_sink: MedallionDatabaseSinkPort | None = None
     try:
+        db_url = loaded_settings.resolved_database_url
+        if db_url is not None:
+            db_sink = PostgresMedallionSink(db_url)
+        bronze_repo: PartitionedParquetRepositoryPort = (
+            MirroringPartitionedParquetRepository(local_bronze_repo, db_sink)
+            if db_sink is not None
+            else local_bronze_repo
+        )
+        silver_repo: PartitionedParquetRepositoryPort = (
+            MirroringPartitionedParquetRepository(local_silver_repo, db_sink)
+            if db_sink is not None
+            else local_silver_repo
+        )
+        gold_repo: PartitionedParquetRepositoryPort = (
+            MirroringPartitionedParquetRepository(local_gold_repo, db_sink)
+            if db_sink is not None
+            else local_gold_repo
+        )
         base_http_client = httpx.AsyncClient(timeout=60.0, **client_kwargs)
         created_clients.append(base_http_client)
         earthdata_auth = EarthdataRedirectAuth(
@@ -512,6 +547,7 @@ def build_container(
             bronze_repo=bronze_repo,
             silver_repo=silver_repo,
             gold_repo=gold_repo,
+            db_sink=db_sink,
             quarantine_sink=quarantine_sink,
             extractor_factory=extractor_factory,
             watermark_service=watermark_service,
@@ -526,5 +562,5 @@ def build_container(
             _owned_http_clients=tuple(created_clients),
         )
     except Exception:
-        _cleanup_on_build_error(dispatcher, tuple(created_clients))
+        _cleanup_on_build_error(dispatcher, tuple(created_clients), db_sink)
         raise

@@ -24,6 +24,25 @@ def format_hive_relpath(partition_cols: Sequence[str], part_tuple: Sequence[str 
     return Path(*[f"{col}={val}" for col, val in zip(partition_cols, part_tuple, strict=True)])
 
 
+def parse_hive_relpath(
+    rel_leaf: Path,
+    partition_cols: Sequence[str],
+    expected_arrow_schema: pa.Schema,
+) -> tuple[str | int, ...]:
+    """Parses a Hive partition directory relative path into typed partition values."""
+    values: list[str | int] = []
+    for col_name, part in zip(partition_cols, rel_leaf.parts, strict=True):
+        prefix = f"{col_name}="
+        if not part.startswith(prefix):
+            raise SchemaContractViolationError(
+                f"Unexpected Hive partition segment {part!r} for column {col_name!r}"
+            )
+        raw_val = part[len(prefix) :]
+        field_type = expected_arrow_schema.field(col_name).type
+        values.append(int(raw_val) if pa.types.is_integer(field_type) else raw_val)
+    return tuple(values)
+
+
 def _normalize_arrow_type(dt: pa.DataType) -> pa.DataType:
     if pa.types.is_large_string(dt):
         return pa.string()
@@ -124,6 +143,28 @@ class AtomicPartitionedParquetRepository(PartitionedParquetRepositoryPort):
         replace_partitions: bool = True,
         target_partitions: Sequence[tuple[str | int, ...]] | None = None,
     ) -> int:
+        total_rows, _ = self.write_partitioned_atomic_tracked(
+            lf=lf,
+            dataset_name=dataset_name,
+            partition_cols=partition_cols,
+            expected_arrow_schema=expected_arrow_schema,
+            run_id=run_id,
+            replace_partitions=replace_partitions,
+            target_partitions=target_partitions,
+        )
+        return total_rows
+
+    def write_partitioned_atomic_tracked(
+        self,
+        lf: pl.LazyFrame,
+        dataset_name: str,
+        partition_cols: Sequence[str],
+        expected_arrow_schema: pa.Schema,
+        run_id: str,
+        replace_partitions: bool = True,
+        target_partitions: Sequence[tuple[str | int, ...]] | None = None,
+    ) -> tuple[int, tuple[tuple[str | int, ...], ...]]:
+        """Atomically writes Parquet and returns (total_rows, touched_or_retired_partitions)."""
         if not replace_partitions and not partition_cols:
             raise ValueError("replace_partitions=False is not supported for unpartitioned datasets")
 
@@ -140,6 +181,9 @@ class AtomicPartitionedParquetRepository(PartitionedParquetRepositoryPort):
 
         staged_files: list[Path] = []
         total_rows = 0
+        touched_partitions: set[tuple[str | int, ...]] = set()
+        if partition_cols and replace_partitions and target_partitions is not None:
+            touched_partitions.update(tuple(pt) for pt in target_partitions)
 
         try:
             is_empty = aligned_lf.limit(1).collect(engine="streaming").is_empty()
@@ -182,6 +226,15 @@ class AtomicPartitionedParquetRepository(PartitionedParquetRepositoryPort):
                         engine="streaming",
                     )
                 staged_files = sorted(staging_dir.rglob("*.parquet"))
+                if partition_cols:
+                    for leaf_dir in {p.parent for p in staged_files}:
+                        touched_partitions.add(
+                            parse_hive_relpath(
+                                leaf_dir.relative_to(staging_dir),
+                                partition_cols,
+                                expected_arrow_schema,
+                            )
+                        )
                 non_part_expected = pa.schema(
                     [f for f in expected_arrow_schema if f.name not in part_col_set]
                 )
@@ -202,7 +255,10 @@ class AtomicPartitionedParquetRepository(PartitionedParquetRepositoryPort):
             shutil.rmtree(staging_dir, ignore_errors=True)
             shutil.rmtree(trash_dir, ignore_errors=True)
 
-        return total_rows
+        ordered_partitions = tuple(
+            sorted(touched_partitions, key=lambda pt: tuple(str(v) for v in pt))
+        )
+        return total_rows, ordered_partitions
 
     def _commit_staged(
         self,

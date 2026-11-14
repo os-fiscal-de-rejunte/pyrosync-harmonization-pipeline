@@ -36,6 +36,7 @@ PyroSync follows deterministic configuration priority:
 | `EARTHDATA_TOKEN` | `CMR_LPDAAC` protected downloads | NASA Earthdata Login Bearer token |
 | `EARTHDATA_USERNAME` | `APPEEARS` / Earthdata Basic fallback | NASA Earthdata username |
 | `EARTHDATA_PASSWORD` | `APPEEARS` / Earthdata Basic fallback | NASA Earthdata password |
+| `DATABASE_URL` | Optional (PostgreSQL / Neon sync) | PostgreSQL DSN mirroring Bronze/Silver/Gold Parquet to `bronze`/`silver`/`gold` schemas |
 | `PYROSYNC_DATA_DIR` | Optional (default `./data`) | Root directory for Medallion Parquet, blobs, quarantine, and SQLite WAL |
 | `PYROSYNC_CONFIG_DIR` | Optional (default `./configs`) | Directory containing `settings.yaml`, `regions.yaml`, `sensors.yaml`, `harmonization.yaml` |
 | `PYROSYNC_LOG_LEVEL` | Optional (`DEBUG`, `INFO`, `WARNING`, `ERROR`) | Structlog minimum log level |
@@ -70,6 +71,9 @@ pyrosync reconcile-sp --region cerrado_matopiba --lookback-days 120
 
 # Inspect persisted SP/NRT watermarks in SQLite WAL
 pyrosync inspect-watermarks --region cerrado_matopiba
+
+# Push already-materialized local Parquet layers into Neon/PostgreSQL (requires DATABASE_URL)
+pyrosync sync-db --layer all
 ```
 
 ## Documentation

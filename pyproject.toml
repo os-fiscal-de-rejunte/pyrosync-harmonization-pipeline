@@ -12,6 +12,7 @@ dependencies = [
     "pydantic>=2.10",
     "pydantic-settings[yaml]>=2.7",
     "pandera[polars]>=0.22",
+    "psycopg[binary]>=3.2",
     "httpx>=0.28",
     "tenacity>=9.0",
     "typer>=0.15",
