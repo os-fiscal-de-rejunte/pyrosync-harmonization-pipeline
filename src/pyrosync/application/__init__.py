@@ -5,6 +5,7 @@ from pyrosync.application.coordination.partition_planner import (
     PartitionPlanner,
     format_modis_julian_date,
 )
+from pyrosync.application.coordination.pipeline_runner import PipelineRunner
 from pyrosync.application.coordination.watermark_service import WatermarkService
 from pyrosync.application.dto import (
     CleanRequest,
@@ -41,6 +42,7 @@ __all__ = [
     "PartitionPlanner",
     "PartitionWorkUnit",
     "PipelineRunReport",
+    "PipelineRunner",
     "ReconcileSPRequest",
     "RunPipelineRequest",
     "SilverCleaningUseCase",
