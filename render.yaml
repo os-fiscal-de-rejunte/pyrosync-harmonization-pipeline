@@ -2,18 +2,14 @@ services:
   - type: web
     name: pyrosync-api
     runtime: python
-    plan: 1c-2g
-    buildCommand: bash render-build.sh
-    startCommand: python -m backend.executar
+    plan: free
+    buildCommand: bash render-build-free.sh
+    startCommand: python -m backend.preview
     healthCheckPath: /live
     autoDeployTrigger: "off"
-    disk:
-      name: pyrosync-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: PYRO_DATA_ROOT
-        value: /var/data/pyro
+        value: /tmp/pyro
       - key: DATABASE_URL
         sync: false
       - key: FIRMS_MAP_KEY

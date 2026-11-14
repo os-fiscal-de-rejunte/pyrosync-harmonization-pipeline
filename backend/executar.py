@@ -15,8 +15,6 @@ from urllib.parse import quote, quote_plus
 import uvicorn
 from psycopg.conninfo import conninfo_to_dict
 
-from backend.hidratacao import hydrate_lake
-
 ROOT = Path(__file__).resolve().parent.parent
 STORAGE = Path(os.environ.get("PYRO_DATA_ROOT", ROOT / "storage")).resolve()
 LAKE = STORAGE / "lake"
@@ -118,6 +116,8 @@ def run_region(region, start, end, sources, static=False):
 
 
 def worker():
+    from backend.hidratacao import hydrate_lake
+
     dsn = os.environ.get("DATABASE_URL") or os.environ.get("BANCO")
     if not dsn:
         update_status(harmonizador="falhou: DATABASE_URL ausente")

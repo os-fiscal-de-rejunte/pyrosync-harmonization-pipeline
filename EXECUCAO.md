@@ -1,14 +1,14 @@
-# API e processamento no Render
+# Prévia gratuita no Render
 
-Este projeto integra a API ao harmonizador V2 e ao modelo regional já treinado. Os três
-componentes são iniciados no mesmo serviço, com ambientes Python separados para preservar as
-dependências e os pesos originais do modelo.
+Este projeto integra a API ao harmonizador V2 e ao modelo regional já treinado. A configuração
+`render.yaml` desta branch usa uma instância gratuita para a API e uma atualização experimental
+do modelo, com ambientes Python separados para preservar as dependências e os pesos originais.
+O plano gratuito suspende a instância após inatividade e apaga seus arquivos ao reiniciá-la.
 
-O arquivo `render.yaml` descreve um serviço de 1 CPU e 2 GB com disco persistente. O processamento grava
-seus arquivos e checkpoints no disco e lê as tabelas existentes em `bronze`, `silver` e `gold`.
-Na primeira execução, o conteúdo dessas tabelas é copiado para o armazenamento local antes de
-qualquer sincronização. Execute apenas uma instância de escrita por banco; outros processos que
-modifiquem as mesmas partições podem entrar em conflito.
+A API lê as tabelas existentes em `bronze`, `silver` e `gold`. O harmonizador fica desativado
+nessa prévia, pois seu armazenamento de arquivos brutos, Parquet e checkpoints precisa persistir.
+A previsão é recalculada enquanto a instância está ativa e poderá ficar temporariamente indisponível
+após uma suspensão ou reinicialização. O plano gratuito não garante execução contínua.
 
 O serviço precisa das seguintes variáveis privadas no Render:
 
@@ -21,11 +21,12 @@ O serviço precisa das seguintes variáveis privadas no Render:
 Nunca inclua os valores dessas variáveis no repositório ou nos comandos de exemplo. A cópia local
 usada pela API está em `storage/.env`, fora do carregamento automático dos testes e ignorada pelo Git.
 
-O ciclo principal processa FIRMS e POWER por região; as máscaras ORNL e CMR são verificadas
-separadamente. AppEEARS é executado quando usuário e senha Earthdata estiverem disponíveis. O
-intervalo padrão entre ciclos principais é de seis horas após o fim da execução anterior, e a
-previsão é atualizada periodicamente com as mesmas verificações de validade do modelo original.
-Falhas nas etapas de ingestão ou limpeza impedem a atualização da camada final daquele ciclo.
+Para execução contínua do harmonizador, use `backend.executar` apenas em um ambiente com disco
+persistente. Na primeira execução, o conteúdo das tabelas do banco é copiado para o armazenamento
+local antes de qualquer sincronização. Execute apenas uma instância de escrita por banco; outros
+processos que modifiquem as mesmas partições podem entrar em conflito. O ciclo principal processa
+FIRMS e POWER, com ORNL e CMR separados; AppEEARS exige usuário e senha Earthdata. Falhas na
+ingestão ou limpeza impedem a atualização da camada final daquele ciclo.
 
 O sistema cria estados diários por célula H3, inclusive para ausência de observação. Esse volume
 cresce conforme as regiões e os dias processados. Acompanhe o uso e o limite do banco e do disco
