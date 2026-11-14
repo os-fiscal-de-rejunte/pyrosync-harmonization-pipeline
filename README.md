@@ -1,72 +1,90 @@
-<div align="center">
+# PyroSync Harmonization Pipeline
 
-# 🔥 PROJECT_NAME
+Hexagonal, Polars-streaming Medallion lakehouse harmonizing active-fire, observation-mask, meteorology, and land-cover/fuel data across five NASA Earth observation APIs (**FIRMS**, **POWER**, **ORNL DAAC MODIS**, **Earthdata CMR + LP DAAC**, and **AppEEARS**) into an analytical Gold Star/Snowflake data mart.
 
-**One-line description of what this repo does.**
+## Core Capabilities
 
-[![CI](https://github.com/os-fiscal-de-rejunte/REPO_NAME/actions/workflows/ci.yml/badge.svg)](https://github.com/os-fiscal-de-rejunte/REPO_NAME/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/os-fiscal-de-rejunte/REPO_NAME?sort=semver)](https://github.com/os-fiscal-de-rejunte/REPO_NAME/releases)
-[![Conventional Commits](https://img.shields.io/badge/Conventional%20Commits-1.0.0-fe5196?logo=conventionalcommits&logoColor=white)](https://www.conventionalcommits.org)
-[![NASA Space Apps 2026](https://img.shields.io/badge/NASA-Space%20Apps%202026-0B3D91?logo=nasa&logoColor=white)](https://www.spaceappschallenge.org)
+- **5-API Resilient Ingestion**: Weighted async `TokenBucketRateLimiter` + `tenacity` exponential jitter retries (`Retry-After` honoring on `429`/`503`), NASA Earthdata `301-308` cookie/Bearer isolation (`EarthdataRedirectAuth`), AppEEARS Bearer caching (`40h` proactive refresh) with SQLite pre-poll recovery, `ThreadPoolExecutor`-offloaded HDF5/NetCDF4/GeoTIFF/Sinusoidal decoders, and immutable `SHA-256` archival (`data/raw_blobs/`).
+- **Zero-Pandas LazyFrame + Arrow Contracts**: Vectorized `polars.LazyFrame` streaming enforced against 19 explicit `pyarrow.Schema` contracts (`5` Bronze, `4` Silver, `10` Gold) with Pandera dead-letter quarantine routing (`data/quarantine/`) and crash-safe `.staging`/`.trash` atomic Parquet commits.
+- **Cross-Sensor & Zero-Fire Harmonization**: Empirical power-law VIIRS-to-MODIS FRP calibration (`7.5 MW` MODIS-equivalent MDL flag), `polars-h3` Resolution 7/8 spatial indexing, MODIS/VIIRS QA & `FireMask` bitmask classification distinguishing genuine `OBSERVED_NO_FIRE` cells from `UNOBSERVED_CLOUD` / `UNOBSERVED_BOWTIE_GLINT` / `UNOBSERVED_NO_PASS`, and `O(N log N)` ECEF `cKDTree` rolling-halo ST-DBSCAN wildfire clustering (`dim_fire_event`).
+- **SP-over-NRT Reconciliation**: Automated lag-buffered Science Quality (`SP`) superseding over Near Real-Time (`NRT`) at partition grain, sub-month backfill merging, zero-row false-alarm leaf cleanup, and SP ghost-event retirement.
 
-</div>
-
-> 📌 **After creating from the template:** replace `PROJECT_NAME` / `REPO_NAME`, update `package-name` in `release-please-config.json` and `name` in `pyproject.toml`, then delete this note.
-
-## Overview
-
-**Challenge:** Harmonization of MODIS and VIIRS Hot Spots
-**Problem:** ...
-**Solution:** ...
-
-<!-- GIF or screenshot of the demo here -->
-
-## Quickstart
+## Installation
 
 ```bash
-git clone https://github.com/os-fiscal-de-rejunte/REPO_NAME.git
-cd REPO_NAME
-cp .env.example .env              # add your FIRMS_MAP_KEY
-python -m venv .venv && source .venv/bin/activate
+python -m venv .venv
+# Activate .venv, then install editable with dev tooling:
 pip install -e ".[dev]"
-pre-commit install --hook-type pre-commit --hook-type commit-msg
-pytest
 ```
 
-## Project structure
+Verify the installed CLI entrypoint:
 
-```
-src/         # source code
-tests/       # tests
-notebooks/   # exploration (outputs cleared before commit)
-data/
-  sample/    # small, versioned samples
-  raw/       # ignored by git
-docs/        # documentation and pitch material
+```bash
+pyrosync --help
 ```
 
-## Data & methodology
+## Configuration
 
-| Source | Product | Use |
+PyroSync follows deterministic configuration priority:
+`init_kwargs > Environment Variables > .env > configs/settings.yaml > Schema Defaults`
+
+### Environment Variables
+
+| Variable | Required For | Description |
 |---|---|---|
-| NASA FIRMS | MODIS C6.1 (Terra/Aqua) | 2000–present hotspots |
-| NASA FIRMS | VIIRS 375 m (S-NPP, NOAA-20, NOAA-21) | 2012–present hotspots |
+| `FIRMS_MAP_KEY` | `ingest`, `reconcile-sp`, `run-all` (when `FIRMS` enabled) | NASA FIRMS API `MAP_KEY` |
+| `EARTHDATA_TOKEN` | `CMR_LPDAAC` protected downloads | NASA Earthdata Login Bearer token |
+| `EARTHDATA_USERNAME` | `APPEEARS` / Earthdata Basic fallback | NASA Earthdata username |
+| `EARTHDATA_PASSWORD` | `APPEEARS` / Earthdata Basic fallback | NASA Earthdata password |
+| `PYROSYNC_DATA_DIR` | Optional (default `./data`) | Root directory for Medallion Parquet, blobs, quarantine, and SQLite WAL |
+| `PYROSYNC_CONFIG_DIR` | Optional (default `./configs`) | Directory containing `settings.yaml`, `regions.yaml`, `sensors.yaml`, `harmonization.yaml` |
+| `PYROSYNC_LOG_LEVEL` | Optional (`DEBUG`, `INFO`, `WARNING`, `ERROR`) | Structlog minimum log level |
+| `PYROSYNC_LOG_FORMAT` | Optional (`console`, `json`) | Structlog output renderer |
+| `PYROSYNC_MAX_HTTP_CONCURRENCY` | Optional (`1..32`, default `8`) | Bounded async HTTP concurrency limit |
+| `PYROSYNC_DECODER_WORKERS` | Optional (`1..32`, default `4`) | `ThreadPoolExecutor` worker count for raster/swath decoding |
+| `PYROSYNC_VIIRS_MASK_MODE` | Optional (`gridded_1km`, `swath_375m`) | VIIRS observation mask resolution mode |
+| `PYROSYNC_FAIL_FAST` | Optional (`bool`, default `false`) | Abort immediately on first ingestion unit failure |
 
-Limitations: harmonized values are model estimates, not observations. A missing detection does not mean zero fire.
+Offline stages (`clean`, `harmonize`, `inspect-watermarks`) do not require `FIRMS_MAP_KEY` or Earthdata credentials.
 
-## Contributing
+### YAML Manifests (`configs/`)
 
-Branch, commit and PR rules: [CONTRIBUTING.md](https://github.com/os-fiscal-de-rejunte/.github/blob/main/CONTRIBUTING.md).
+- `configs/regions.yaml`: Configured AOIs (`cerrado_matopiba`, `pantanal_basin`, `california_sierra`) with bounding boxes, closed EPSG:4326 polygons, H3 resolutions (`7` / `8`), timezones, and fire-season months.
+- `configs/sensors.yaml`: Sensor metadata and SCD2 orbital drift epochs (`MODIS_TERRA`, `MODIS_AQUA`, `VIIRS_SNPP`, `VIIRS_NOAA20`, `VIIRS_NOAA21`).
+- `configs/harmonization.yaml`: Lag buffers (`sp_safety_lag_days`, `nrt_safety_lag_hours`, `merra2_reanalysis_lag_days`), `spatial_strategy` (`st_dbscan` or `h3_grid`), `clear_land_threshold`, `min_ipw_clear_fraction`, `modis_equiv_mdl_mw`, ST-DBSCAN parameters, and FRP power-law coefficients.
+- `configs/settings.yaml`: Non-secret runtime defaults.
 
+## CLI Usage
+
+```bash
+# Run complete Bronze -> Silver -> Gold Medallion pipeline end-to-end
+pyrosync run-all --start-date 2025-09-01 --end-date 2025-09-15 --region cerrado_matopiba
+
+# Execute individual stages
+pyrosync ingest --start-date 2025-09-01 --end-date 2025-09-15 --region cerrado_matopiba --source-api FIRMS --source-api POWER
+pyrosync clean --start-date 2025-09-01 --end-date 2025-09-15 --region cerrado_matopiba
+pyrosync harmonize --start-date 2025-09-01 --end-date 2025-09-15 --region cerrado_matopiba --spatial-strategy st_dbscan
+
+# Reconcile newly finalized Science Quality (SP) partitions over prior NRT data
+pyrosync reconcile-sp --region cerrado_matopiba --lookback-days 120
+
+# Inspect persisted SP/NRT watermarks in SQLite WAL
+pyrosync inspect-watermarks --region cerrado_matopiba
 ```
-git switch -c feat/12-short-description
-git commit -m "feat(pipeline): add FIRMS archive ingestion"
+
+## Documentation
+
+- [Hexagonal Architecture Overview](docs/architecture/hexagonal_overview.md)
+- [Medallion Data Flow & Atomic Persistence](docs/architecture/medallion_data_flow.md)
+- [Data Dictionary (19 Datasets + SQLite WAL)](docs/data_dictionary.md)
+- [ADR-001: H3 Spatial Indexing & Rolling-Halo ST-DBSCAN](docs/adr/001-h3-resolution-and-st-dbscan.md)
+- [ADR-002: SP-over-NRT Partition Reconciliation & Ghost Retirement](docs/adr/002-sp-nrt-partition-replacement.md)
+
+## Development & Verification
+
+```bash
+ruff check .
+ruff format --check .
+mypy src tests
+pytest -v
 ```
-
-## Team
-
-Built by **[Os Fiscal de Rejunte](https://github.com/os-fiscal-de-rejunte)** for the NASA Space Apps Challenge 2026, São Paulo.
-
-## License & acknowledgments
-
-[MIT](LICENSE). We acknowledge the use of data and imagery from LANCE FIRMS operated by NASA's Earth Science Data and Information System (ESDIS) with funding provided by NASA Headquarters.
