@@ -1,0 +1,46 @@
+{
+  "xllcorner": "-5002344.63",
+  "yllcorner": "-974809.95",
+  "cellsize": 926.625433055833,
+  "nrows": 4,
+  "ncols": 4,
+  "latitude": -8.75,
+  "longitude": -45.5,
+  "subset": [
+    {
+      "modis_date": "A2025244",
+      "calendar_date": "2025-09-01",
+      "band": "FireMask",
+      "tile": "h13v09",
+      "data": [5, 5, 4, 3, 5, 8, 9, 5, 5, 4, 5, 5, 1, 5, 5, 2]
+    },
+    {
+      "modis_date": "A2025244",
+      "calendar_date": "2025-09-01",
+      "band": "QA",
+      "tile": "h13v09",
+      "data": [2, 2, 2, 0, 2, 6, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+    },
+    {
+      "modis_date": "A2025244",
+      "calendar_date": "2025-09-01",
+      "band": "MaxFRP",
+      "tile": "h13v09",
+      "data": [0, 0, 0, 0, 0, 24.5, 48.2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    },
+    {
+      "modis_date": "A2025252",
+      "calendar_date": "2025-09-09",
+      "band": "FireMask",
+      "tile": "h13v09",
+      "data": [5, 5, 5, 3, 5, 5, 7, 5, 4, 4, 5, 5, 5, 5, 5, 5]
+    },
+    {
+      "modis_date": "A2025252",
+      "calendar_date": "2025-09-09",
+      "band": "QA",
+      "tile": "h13v09",
+      "data": [2, 2, 2, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+    }
+  ]
+}

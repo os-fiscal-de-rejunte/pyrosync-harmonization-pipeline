@@ -1,0 +1,8 @@
+{
+  "dates": [
+    {"modis_date": "A2025236", "calendar_date": "2025-08-24"},
+    {"modis_date": "A2025244", "calendar_date": "2025-09-01"},
+    {"modis_date": "A2025252", "calendar_date": "2025-09-09"},
+    {"modis_date": "A2025260", "calendar_date": "2025-09-17"}
+  ]
+}
