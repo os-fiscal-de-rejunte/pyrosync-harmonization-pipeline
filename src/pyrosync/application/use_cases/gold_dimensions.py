@@ -30,6 +30,7 @@ from pyrosync.domain.contracts.gold_contracts import (
     SENTINEL_REGION_ID,
     SENTINEL_STR_KEY,
 )
+from pyrosync.domain.exceptions import ConfigurationError
 from pyrosync.domain.models.entities import RegionSpec, SensorSpec
 from pyrosync.domain.policies.spatial_poly import _region_to_h3_poly
 from pyrosync.domain.ports.repositories import PartitionedParquetRepositoryPort
@@ -190,28 +191,64 @@ class GoldDimensionBuilderUseCase:
         )
 
     def _seed_dim_sensor(self, sensors: Sequence[SensorSpec], run_id: str) -> None:
-        records: list[dict[str, object]] = [
-            {
-                "sensor_key": SENTINEL_INT_KEY,
-                "sensor_code": "UNKNOWN",
-                "instrument": "UNKNOWN",
-                "satellite": "UNKNOWN",
-                "firms_sp_source": "UNKNOWN",
-                "firms_nrt_source": "UNKNOWN",
-                "nominal_nadir_res_m": 0,
-                "nadir_pixel_area_km2": 0.0,
-                "mir_band_name": "UNKNOWN",
-                "tir_band_name": "UNKNOWN",
-                "nominal_overpass_lst": "UNKNOWN",
-                "orbital_drift_flag": False,
-                "valid_from_date": date(1970, 1, 1),
-                "valid_to_date": SENTINEL_END_DATE,
-                "is_current": True,
-            }
-        ]
-        key_seq = 1
+        schema = arrow_schema_to_polars(GOLD_DIM_SENSOR_ARROW_SCHEMA)
+        existing = self._gold.scan(
+            "dim_sensor", expected_arrow_schema=GOLD_DIM_SENSOR_ARROW_SCHEMA
+        ).collect(engine="streaming")
+        records: list[dict[str, object]] = existing.to_dicts()
+        keys = [int(record["sensor_key"]) for record in records]
+        if len(keys) != len(set(keys)):
+            raise ConfigurationError("Duplicate sensor keys in existing dimension")
+        if SENTINEL_INT_KEY not in keys:
+            records.append(
+                {
+                    "sensor_key": SENTINEL_INT_KEY,
+                    "sensor_code": "UNKNOWN",
+                    "instrument": "UNKNOWN",
+                    "satellite": "UNKNOWN",
+                    "firms_sp_source": "UNKNOWN",
+                    "firms_nrt_source": "UNKNOWN",
+                    "nominal_nadir_res_m": 0,
+                    "nadir_pixel_area_km2": 0.0,
+                    "mir_band_name": "UNKNOWN",
+                    "tir_band_name": "UNKNOWN",
+                    "nominal_overpass_lst": "UNKNOWN",
+                    "orbital_drift_flag": False,
+                    "valid_from_date": date(1970, 1, 1),
+                    "valid_to_date": SENTINEL_END_DATE,
+                    "is_current": True,
+                }
+            )
+        elif not any(
+            record["sensor_key"] == SENTINEL_INT_KEY and record["sensor_code"] == "UNKNOWN"
+            for record in records
+        ):
+            raise ConfigurationError("Existing sentinel sensor key has a different meaning")
+        key_seq = max([0, *keys]) + 1
         for spec in sorted(sensors, key=lambda s: s.sensor_code):
             for epoch in sorted(spec.epochs, key=lambda ep: ep.valid_from_date):
+                start = epoch.valid_from_date
+                end = epoch.valid_to_date or SENTINEL_END_DATE
+                overlaps = [
+                    record
+                    for record in records
+                    if record["sensor_code"] == spec.sensor_code
+                    and record["valid_from_date"] <= end
+                    and record["valid_to_date"] >= start
+                ]
+                if overlaps:
+                    if len(overlaps) != 1 or not (
+                        overlaps[0]["valid_from_date"] <= start
+                        and overlaps[0]["valid_to_date"] >= end
+                        and overlaps[0]["instrument"] == spec.instrument
+                        and overlaps[0]["satellite"] == spec.satellite
+                    ):
+                        raise ConfigurationError(
+                            f"Existing sensor validity conflicts with {spec.sensor_code}"
+                        )
+                    continue
+                if key_seq > 32767:
+                    raise ConfigurationError("Sensor dimension has no available keys")
                 records.append(
                     {
                         "sensor_key": key_seq,
@@ -226,14 +263,13 @@ class GoldDimensionBuilderUseCase:
                         "tir_band_name": spec.tir_band_name,
                         "nominal_overpass_lst": epoch.nominal_overpass_lst,
                         "orbital_drift_flag": epoch.orbital_drift_flag,
-                        "valid_from_date": epoch.valid_from_date,
-                        "valid_to_date": epoch.valid_to_date or SENTINEL_END_DATE,
+                        "valid_from_date": start,
+                        "valid_to_date": end,
                         "is_current": epoch.valid_to_date is None,
                     }
                 )
                 key_seq += 1
 
-        schema = arrow_schema_to_polars(GOLD_DIM_SENSOR_ARROW_SCHEMA)
         self._gold.write_partitioned_atomic(
             pl.DataFrame(records, schema=schema).lazy(),
             "dim_sensor",
