@@ -18,6 +18,7 @@ from backend.banco import consulta
 from backend.calendario import consultar as consultar_calendario
 from backend.cenario import calcular_cenario
 from backend.geografia import paises
+from backend.pontos_firms import consultar_pontos
 from backend.previsao_global import prever as prever_global
 
 RAIZ = Path(__file__).resolve().parent.parent
@@ -331,6 +332,19 @@ def calendario(
     )
 
 
+@app.get("/api/focos-firms")
+def focos_firms(
+    inicio: date,
+    fim: date,
+    pais: str | None = None,
+    regiao: str | None = None,
+    area: str | None = None,
+    sensor: Literal["MODIS", "VIIRS"] = "VIIRS",
+    limite: int = Query(350, ge=1, le=1000),
+):
+    return consultar_pontos(inicio, fim, pais, area, regiao, sensor, limite, REGIOES_DETALHADAS)
+
+
 class PedidoCenario(BaseModel):
     pais: str = Field(min_length=2, max_length=120)
     regiao: str | None = Field(default=None, max_length=120)
@@ -417,3 +431,9 @@ def previsao(
         return resposta.json()
     except (httpx.HTTPError, ValueError):
         raise HTTPException(503, "Serviço do modelo indisponível.") from None
+
+
+if (RAIZ / "atlas_dist" / "index.html").is_file():
+    from server.app import app as atlas_app
+
+    app.mount("/", atlas_app, name="atlas")
