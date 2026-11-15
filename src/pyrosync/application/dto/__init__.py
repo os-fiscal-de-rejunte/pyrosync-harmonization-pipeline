@@ -1,6 +1,10 @@
 """Application data-transfer objects for requests, partition plans, and run reports."""
 
-from pyrosync.application.dto.partition_plan import ExecutionPlan, PartitionWorkUnit
+from pyrosync.application.dto.partition_plan import (
+    ExecutionPlan,
+    GlobalExecutionPlan,
+    PartitionWorkUnit,
+)
 from pyrosync.application.dto.requests import (
     CleanRequest,
     HarmonizeRequest,
@@ -17,6 +21,7 @@ from pyrosync.application.dto.results import (
 __all__ = [
     "CleanRequest",
     "ExecutionPlan",
+    "GlobalExecutionPlan",
     "HarmonizeRequest",
     "IngestRequest",
     "LayerExecutionSummary",

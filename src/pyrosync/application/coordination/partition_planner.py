@@ -44,7 +44,8 @@ def iter_month_windows(start_date: date, end_date: date) -> list[tuple[int, int,
     return windows
 
 
-def _chunk_date_window(window: DateWindow, max_days: int) -> list[DateWindow]:
+def chunk_date_window(window: DateWindow, max_days: int) -> list[DateWindow]:
+    """Splits an inclusive DateWindow into contiguous chunks of at most max_days."""
     chunks: list[DateWindow] = []
     cursor = window.start
     while cursor <= window.end:
@@ -52,6 +53,9 @@ def _chunk_date_window(window: DateWindow, max_days: int) -> list[DateWindow]:
         chunks.append(DateWindow(cursor, chunk_end))
         cursor = chunk_end + timedelta(days=1)
     return chunks
+
+
+_chunk_date_window = chunk_date_window
 
 
 def _clamp_span_interval(
@@ -224,7 +228,8 @@ def _build_unit_key(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
-def _split_tier(window: DateWindow, sp_cutoff: date) -> list[tuple[ProcessingTier, DateWindow]]:
+def split_tier(window: DateWindow, sp_cutoff: date) -> list[tuple[ProcessingTier, DateWindow]]:
+    """Splits a DateWindow cleanly across the SP-finalized cutoff date into SP and NRT."""
     if window.end <= sp_cutoff:
         return [(ProcessingTier.SP, window)]
     if window.start > sp_cutoff:
@@ -233,6 +238,9 @@ def _split_tier(window: DateWindow, sp_cutoff: date) -> list[tuple[ProcessingTie
         (ProcessingTier.SP, DateWindow(window.start, sp_cutoff)),
         (ProcessingTier.NRT, DateWindow(sp_cutoff + timedelta(days=1), window.end)),
     ]
+
+
+_split_tier = split_tier
 
 
 class PartitionPlanner:

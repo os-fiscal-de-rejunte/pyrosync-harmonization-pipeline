@@ -4,6 +4,7 @@ from pyrosync.infrastructure.extractors.appeears_extractor import AppeearsExtrac
 from pyrosync.infrastructure.extractors.cmr_lpdaac_extractor import CmrLpDaacExtractor
 from pyrosync.infrastructure.extractors.factory import ExtractorFactory
 from pyrosync.infrastructure.extractors.firms_extractor import FirmsExtractor
+from pyrosync.infrastructure.extractors.firms_global_extractor import FirmsGlobalExtractor
 from pyrosync.infrastructure.extractors.ornl_modis_extractor import (
     OrnlModisExtractor,
     plan_ornl_geodesic_tiles,
@@ -19,6 +20,7 @@ __all__ = [
     "CmrLpDaacExtractor",
     "ExtractorFactory",
     "FirmsExtractor",
+    "FirmsGlobalExtractor",
     "OrnlModisExtractor",
     "PowerExtractor",
     "plan_ornl_geodesic_tiles",

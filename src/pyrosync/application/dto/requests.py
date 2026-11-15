@@ -23,6 +23,7 @@ class IngestRequest:
     source_apis: tuple[SourceAPI, ...] = ()
     include_static: bool = True
     force_reingest_sp: bool = False
+    global_fanout: bool = False
     run_id: str | None = None
 
     def __post_init__(self) -> None:
@@ -64,6 +65,7 @@ class ReconcileSPRequest:
     shard_ids: tuple[str, ...] = ()
     lookback_days: int = 120
     as_of_date: date | None = None
+    global_fanout: bool = False
     run_id: str | None = None
 
     def __post_init__(self) -> None:
@@ -82,6 +84,7 @@ class RunPipelineRequest:
     include_static: bool = True
     fail_fast: bool = False
     effective_cutoff_date: date | None = None
+    global_fanout: bool = False
     run_id: str | None = None
 
     def __post_init__(self) -> None:

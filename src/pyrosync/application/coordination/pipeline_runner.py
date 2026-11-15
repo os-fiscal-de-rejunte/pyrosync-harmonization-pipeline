@@ -92,6 +92,7 @@ class PipelineRunner:
                 shard_ids=target_shard_ids,
                 source_apis=request.source_apis,
                 include_static=request.include_static,
+                global_fanout=request.global_fanout,
                 run_id=run_id,
             ),
             fail_fast=request.fail_fast,
@@ -107,6 +108,7 @@ class PipelineRunner:
                 run_id=run_id,
             )
         )
+        self._gold_dims.refresh_h3_cell_biomes(list(target_shard_ids), run_id)
 
         # 4. Gold partition dimensions & Star/Snowflake harmonization
         gold_t0 = time.perf_counter()
