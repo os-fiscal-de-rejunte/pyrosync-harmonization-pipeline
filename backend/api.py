@@ -10,6 +10,7 @@ import h3
 import httpx
 import yaml
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from shapely import Point
@@ -18,6 +19,7 @@ from backend.banco import consulta
 from backend.calendario import consultar as consultar_calendario
 from backend.cenario import calcular_cenario
 from backend.geografia import paises
+from backend.historico_mensal import obter_bloco
 from backend.monitoramento import recentes_em_cache
 from backend.pontos_firms import consultar_pontos
 from backend.previsao_global import prever as prever_global
@@ -383,11 +385,18 @@ def focos_firms(
 
 @app.get("/api/focos-recentes")
 def focos_recentes(
-    pais: str = Query(min_length=2, max_length=120),
+    pais: str | None = Query(default=None, min_length=2, max_length=120),
     regiao: str | None = Query(default=None, max_length=120),
     depois: str | None = Query(default=None, pattern=r"^[0-9a-f]{32}$"),
 ):
-    return recentes_em_cache(pais, regiao, 500, REGIOES_DETALHADAS, depois)
+    return recentes_em_cache(pais, regiao, 300000, REGIOES_DETALHADAS, depois)
+
+
+@app.get("/api/historico-mensal/{z}/{x}/{y}.png")
+def historico_mensal(z: int, x: int, y: int, mes: str = Query(min_length=7, max_length=7),
+                      pais: str | None = Query(default=None, min_length=2, max_length=120)):
+    imagem = obter_bloco(z, x, y, mes, pais)
+    return Response(imagem, media_type="image/png", headers={"Cache-Control": "public, max-age=900"})
 
 
 class PedidoCenario(BaseModel):

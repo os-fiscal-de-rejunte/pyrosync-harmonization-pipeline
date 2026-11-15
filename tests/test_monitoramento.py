@@ -47,6 +47,9 @@ def test_recentes_priorizam_pontos_mais_novos_e_identificam_amostra(monkeypatch)
             return Resposta()
 
     monkeypatch.setattr(monitoramento.httpx, "Client", Cliente)
+    monkeypatch.setattr(monitoramento, "obter_disponibilidade", lambda *args: {
+        fonte: (agora.date() - timedelta(days=10), agora.date()) for fonte, _ in monitoramento.FONTES
+    })
     dados = monitoramento.consultar_recentes("Brazil", None, 3, {}, referencia=set())
     assert len(dados.novos) == 3
     assert dados.dados["total_disponibilizado"] == 8
@@ -85,9 +88,64 @@ def test_recentes_nao_confundem_falha_da_fonte_com_ausencia_de_focos(monkeypatch
             raise httpx.ConnectError("fonte indisponível")
 
     monkeypatch.setattr(monitoramento.httpx, "Client", Cliente)
+    hoje = datetime.now(UTC).date()
+    monkeypatch.setattr(monitoramento, "obter_disponibilidade", lambda *args: {
+        fonte: (hoje - timedelta(days=10), hoje) for fonte, _ in monitoramento.FONTES
+    })
     with pytest.raises(HTTPException) as erro:
         monitoramento.consultar_recentes("Brazil", None, 5, {})
     assert erro.value.status_code == 503
+
+
+def test_mundo_usa_cobertura_global_e_ignora_satelite_sem_dados_atuais(monkeypatch):
+    monitoramento._cache.clear()
+    monkeypatch.setenv("FIRMS_MAP_KEY", "chave-de-teste")
+    hoje = datetime.now(UTC).date()
+    monkeypatch.setattr(monitoramento, "obter_disponibilidade", lambda *args: {
+        "VIIRS_NOAA20_NRT": (hoje - timedelta(days=30), hoje),
+        "VIIRS_SNPP_NRT": (hoje - timedelta(days=30), hoje - timedelta(days=5)),
+    })
+    urls = []
+
+    class Resposta:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def raise_for_status(self): pass
+        def iter_lines(self):
+            yield "latitude,longitude,acq_date,acq_time,satellite,confidence"
+            yield f"-7.1,-44.1,{hoje.isoformat()},0000,N,high"
+
+    class Cliente:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def stream(self, method, url):
+            urls.append(url)
+            return Resposta()
+
+    monkeypatch.setattr(monitoramento.httpx, "Client", Cliente)
+    resultado = monitoramento.consultar_recentes(None, None, 100, {}, set())
+    assert len(urls) == 1 and "/VIIRS_NOAA20_NRT/world/2" in urls[0]
+    assert resultado.dados["pais"] is None
+    assert resultado.dados["fontes"] == ["VIIRS_NOAA20_NRT"]
+
+
+def test_cache_reinicia_referencia_se_fontes_mudarem(monkeypatch):
+    monitoramento._cache.clear()
+    relogio = [1000.0]
+    monkeypatch.setattr(monitoramento.time, "monotonic", lambda: relogio[0])
+
+    def consultar(pais, regiao, limite, configuradas, referencia):
+        fontes = ["MODIS"] if referencia is None else ["MODIS", "VIIRS"]
+        return monitoramento.Varredura({"limite": limite, "fontes": fontes}, {"id"}, [], 0)
+
+    monkeypatch.setattr(monitoramento, "consultar_recentes", consultar)
+    inicial = monitoramento.recentes_em_cache(None, None, 100, {})
+    relogio[0] += monitoramento.INTERVALO_CACHE + 1
+    atual = monitoramento.recentes_em_cache(None, None, 100, {}, inicial["metadata"]["versao"])
+    assert atual["metadata"]["referencia_reiniciada"] is True
+    assert atual["features"] == []
+    monitoramento._cache.clear()
 
 
 def test_cache_compartilha_consultas_simultaneas(monkeypatch):

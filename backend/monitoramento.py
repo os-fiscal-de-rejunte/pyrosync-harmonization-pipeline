@@ -14,7 +14,7 @@ import httpx
 from fastapi import HTTPException
 from shapely import intersects_xy
 
-from backend.calendario import URL, selecionar_area
+from backend.calendario import URL, obter_disponibilidade, selecionar_area
 
 FONTES = (
     ("MODIS_NRT", "MODIS"),
@@ -74,9 +74,13 @@ def consultar_recentes(pais, regiao, limite, regioes_configuradas, referencia=No
     chave = os.environ.get("FIRMS_MAP_KEY")
     if not chave:
         raise HTTPException(503, "A chave da NASA FIRMS não está configurada.")
-    limites, geometria, nome_pais, nome_regiao = selecionar_area(
-        None, pais, regiao, regioes_configuradas
-    )
+    if pais or regiao:
+        limites, geometria, nome_pais, nome_regiao = selecionar_area(
+            None, pais, regiao, regioes_configuradas
+        )
+        areas = [",".join(format(valor, ".10g") for valor in caixa) for caixa in limites]
+    else:
+        areas, geometria, nome_pais, nome_regiao = ["world"], None, None, None
     agora = datetime.now(UTC)
     inicio = (agora - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     novos = []
@@ -84,9 +88,14 @@ def consultar_recentes(pais, regiao, limite, regioes_configuradas, referencia=No
     identidades = set()
     try:
         with httpx.Client(timeout=httpx.Timeout(45, connect=15)) as cliente:
-            for fonte, familia in FONTES:
-                for caixa in limites:
-                    area = ",".join(format(valor, ".10g") for valor in caixa)
+            disponibilidade = obter_disponibilidade(chave, cliente)
+            fontes = [(fonte, familia) for fonte, familia in FONTES
+                      if fonte in disponibilidade and disponibilidade[fonte][0] <= agora.date()
+                      and disponibilidade[fonte][1] >= inicio.date()]
+            if not fontes:
+                raise ValueError("Nenhuma fonte atual disponível")
+            for fonte, familia in fontes:
+                for area in areas:
                     url = f"{URL}/area/csv/{chave}/{fonte}/{area}/2"
                     with cliente.stream("GET", url) as resposta:
                         resposta.raise_for_status()
@@ -123,7 +132,7 @@ def consultar_recentes(pais, regiao, limite, regioes_configuradas, referencia=No
             "consultado_em_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             "total_disponibilizado": len(identidades),
             "limite": limite,
-            "fontes": [fonte for fonte, _ in FONTES],
+            "fontes": [fonte for fonte, _ in fontes],
             "camada": "firms_nrt_direta",
         },
         identidades=identidades,
@@ -169,7 +178,7 @@ def _resposta(entrada, depois):
 
 
 def recentes_em_cache(pais, regiao, limite, regioes_configuradas, depois=None):
-    chave = (pais.casefold().strip(), (regiao or "").casefold().strip(), limite)
+    chave = ((pais or "").casefold().strip(), (regiao or "").casefold().strip(), limite)
     with _trava:
         item = _cache.get(chave)
         if item and item["expira"] > time.monotonic():
@@ -199,9 +208,11 @@ def recentes_em_cache(pais, regiao, limite, regioes_configuradas, depois=None):
         with _trava:
             versao = uuid4().hex
             historico = list(item["historico"]) if item else []
-            if item:
+            if item and item["dados"].get("fontes") == resultado.dados.get("fontes"):
                 historico.append({"antes": item["versao"], "depois": versao,
                                   "novos": resultado.novos, "total": resultado.total_novos})
+            elif item:
+                historico = []
             entrada = {"expira": time.monotonic() + INTERVALO_CACHE, "dados": resultado.dados,
                        "identidades": resultado.identidades, "versao": versao,
                        "historico": historico[-6:]}

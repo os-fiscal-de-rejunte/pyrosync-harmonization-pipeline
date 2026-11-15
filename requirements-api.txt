@@ -6,3 +6,4 @@ shapely==2.2.0
 PyYAML>=6,<7
 httpx>=0.28,<1
 python-dotenv>=1,<2
+Pillow>=11,<13
