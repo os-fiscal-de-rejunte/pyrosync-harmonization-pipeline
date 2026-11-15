@@ -2,7 +2,9 @@
 
 `GET /api/previsao` sem filtros mantém a previsão existente para a grade piloto do MATOPIBA. Com `pais`, `regiao` ou `area`, a API solicita clima local à NASA POWER e aplica o modo `somente_clima` do artefato já treinado. Nenhum novo treinamento é realizado.
 
-Exemplo: `GET /api/previsao?pais=Grenada&regiao=Saint%20George`. Países são aceitos por nome ou código ISO; `regiao` aceita estados e províncias; `area` aceita `oeste,sul,leste,norte`. A resposta é um GeoJSON com células de 0,25 grau que intersectam a seleção. Por padrão são retornadas até oito células; informe `limite` entre 1 e 8 e repita a consulta com `cursor` igual a `proximo_cursor` para obter as seguintes.
+Exemplo: `GET /api/previsao?pais=Grenada&regiao=Saint%20George`. Países são aceitos por nome ou código ISO; `regiao` aceita estados e províncias; `area` aceita `oeste,sul,leste,norte`. A resposta é um GeoJSON com células de 0,25 grau que intersectam a seleção. Na primeira consulta, deixe `cursor` em branco ou use `0`. Por padrão são retornadas até oito células; informe `limite` entre 1 e 8. Se `proximo_cursor` não for nulo, informe esse valor na próxima consulta com os mesmos filtros. Ao trocar país, região ou área, volte a deixar `cursor` em branco ou use `0`.
+
+Quando um cursor estiver fora da grade ou depois da última célula da seleção, a API reinicia na primeira página e informa o ajuste em `cursor_reiniciado`, `cursor_aplicado` e `aviso_paginacao`. Se `proximo_cursor` for nulo, a página atual já é a última.
 
 A previsão se refere ao próximo dia UTC. As variáveis climáticas seguem o preparo usado no treinamento: oito dias entre D-10 e D-3; chuva acumulada e médias das demais variáveis. A temperatura, umidade, vento, precipitação e umidade do solo são consultados na resolução da NASA POWER. Quando qualquer variável necessária falta, a célula retorna `dados_insuficientes` e probabilidade nula.
 

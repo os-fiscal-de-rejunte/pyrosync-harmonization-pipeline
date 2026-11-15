@@ -9,6 +9,23 @@ import backend.api as api
 import backend.previsao_global as global_api
 
 
+@pytest.fixture
+def modelo_falso(monkeypatch):
+    clima = {"clima_" + nome: 1.0 for nome in global_api.UNIDADES}
+    monkeypatch.setattr(global_api, "consultar_power", lambda *_: clima)
+    monkeypatch.setattr(
+        global_api,
+        "executar_modelo",
+        lambda entradas: {
+            "valores": [0.2] * len(entradas),
+            "calibrado": False,
+            "avaliacao_espacial_no_piloto": {"roc_auc": 0.49},
+            "avaliacao_global_independente": {"status_calibrador": "nao_aprovado"},
+            "sha256_modelo": "modelo-existente",
+        },
+    )
+
+
 def corpo_power(inicio, fim):
     datas = [(inicio + timedelta(days=i)).strftime("%Y%m%d") for i in range(8)]
     return {
@@ -97,3 +114,51 @@ def test_atualizacao_do_modelo_impede_inferencia_concorrente():
         assert erro.value.status_code == 503
     finally:
         global_api.TRAVA_MODELO.release()
+
+
+def test_cursor_fora_da_grade_reinicia_a_consulta_do_brasil(modelo_falso):
+    resposta = TestClient(api.app).get(
+        "/api/previsao", params={"pais": "Brasil", "limite": 2, "cursor": 1036800}
+    )
+    assert resposta.status_code == 200
+    dados = resposta.json()
+    assert len(dados["features"]) == 2
+    assert dados["cursor_solicitado"] == 1036800
+    assert dados["cursor_aplicado"] == 0
+    assert dados["cursor_reiniciado"]
+    assert "primeira página" in dados["aviso_paginacao"]
+
+
+def test_primeira_consulta_sem_cursor_e_paginacao_normal(modelo_falso):
+    cliente = TestClient(api.app)
+    parametros = {"area": "-62,12,-61.5,12.5", "limite": 1}
+    primeira = cliente.get("/api/previsao", params=parametros).json()
+    primeira_zero = cliente.get("/api/previsao", params={**parametros, "cursor": 0}).json()
+    segunda = cliente.get(
+        "/api/previsao", params={**parametros, "cursor": primeira["proximo_cursor"]}
+    ).json()
+    assert primeira["cursor_solicitado"] is None
+    assert primeira["cursor_aplicado"] == 0
+    assert not primeira["cursor_reiniciado"]
+    assert primeira["features"] == primeira_zero["features"]
+    assert (
+        primeira["features"][0]["properties"]["celula_id"]
+        != (segunda["features"][0]["properties"]["celula_id"])
+    )
+    assert not segunda["cursor_reiniciado"]
+
+
+def test_cursor_de_selecao_anterior_reinicia_quando_nao_ha_celulas(modelo_falso):
+    cliente = TestClient(api.app)
+    grenada = cliente.get(
+        "/api/previsao", params={"pais": "Grenada", "regiao": "Saint George", "limite": 1}
+    ).json()
+    resposta = cliente.get(
+        "/api/previsao", params={"pais": "Brasil", "limite": 1, "cursor": grenada["proximo_cursor"]}
+    )
+    assert resposta.status_code == 200
+    dados = resposta.json()
+    assert dados["features"]
+    assert dados["cursor_aplicado"] == 0
+    assert dados["cursor_reiniciado"]
+    assert "seleção" in dados["aviso_paginacao"]

@@ -335,8 +335,14 @@ def previsao(
     regiao: str | None = Query(None, description="Estado, província ou região configurada."),
     area: str | None = Query(None, description="Retângulo oeste,sul,leste,norte em graus."),
     limite: int = Query(8, ge=1, le=8, description="Quantidade máxima de células por página."),
-    cursor: int = Query(
-        0, ge=0, le=1036800, description="Use proximo_cursor da resposta anterior."
+    cursor: int | None = Query(
+        None,
+        ge=0,
+        description=(
+            "Primeira consulta: deixe em branco ou use 0. Para a página seguinte, "
+            "informe o valor de proximo_cursor da mesma consulta. Ao trocar país, "
+            "região ou área, deixe em branco novamente."
+        ),
     ),
 ):
     if pais or regiao or area:

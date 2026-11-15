@@ -19,6 +19,7 @@ from backend.modelo_trava import TRAVA_MODELO
 RAIZ = Path(__file__).resolve().parent.parent
 POWER = "https://power.larc.nasa.gov/api/temporal/daily/point"
 UNIDADES = {"T2M": "C", "RH2M": "%", "PRECTOTCORR": "mm/day", "WS10M": "m/s", "GWETROOT": "1"}
+TOTAL_CELULAS = 1440 * 720
 _cache = {}
 _cache_trava = threading.Lock()
 _power_trava = threading.BoundedSemaphore(2)
@@ -170,7 +171,23 @@ def _prever(pais, area, regiao, limite, cursor, regioes_configuradas):
     limites, geometria, nome_pais, nome_regiao = selecionar_area(
         area, pais, regiao, regioes_configuradas
     )
-    celulas, proximo = listar_celulas(limites, geometria, limite, cursor)
+    cursor_solicitado = cursor
+    cursor_aplicado = cursor or 0
+    aviso_paginacao = None
+    if cursor_aplicado >= TOTAL_CELULAS:
+        cursor_aplicado = 0
+        aviso_paginacao = (
+            "O cursor informado está fora da grade. A consulta foi reiniciada na primeira página."
+        )
+    celulas, proximo = listar_celulas(limites, geometria, limite, cursor_aplicado)
+    if not celulas and cursor_aplicado:
+        celulas, proximo = listar_celulas(limites, geometria, limite, 0)
+        if celulas:
+            cursor_aplicado = 0
+            aviso_paginacao = (
+                "Não havia células para este cursor na seleção. "
+                "A consulta foi reiniciada na primeira página."
+            )
     hoje = datetime.now(UTC).date()
     alvo = hoje + timedelta(days=1)
     inicio_clima, fim_clima = alvo - timedelta(days=10), alvo - timedelta(days=3)
@@ -261,6 +278,10 @@ def _prever(pais, area, regiao, limite, cursor, regioes_configuradas):
         if resultado
         else None,
         "sha256_modelo": resultado["sha256_modelo"] if resultado else None,
+        "cursor_solicitado": cursor_solicitado,
+        "cursor_aplicado": cursor_aplicado,
+        "cursor_reiniciado": aviso_paginacao is not None,
+        "aviso_paginacao": aviso_paginacao,
         "proximo_cursor": proximo,
         "interpretacao": "Saída do modelo para a chance condicional de detectar ao menos um "
         "pixel VIIRS NOAA-20 na célula de 0,25 grau, caso a máscara futura seja "
