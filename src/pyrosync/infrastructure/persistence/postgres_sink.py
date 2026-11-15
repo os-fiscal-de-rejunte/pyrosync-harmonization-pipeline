@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
 import polars as pl
@@ -39,7 +41,8 @@ from pyrosync.domain.contracts.arrow_schemas import (
     SILVER_MASKS_ARROW_SCHEMA,
     SILVER_WEATHER_ARROW_SCHEMA,
 )
-from pyrosync.domain.exceptions import ConfigurationError, PersistenceError
+from pyrosync.domain.contracts.gold_contracts import SENTINEL_SHARD_ID
+from pyrosync.domain.exceptions import ConfigurationError, PersistenceError, SchemaDriftError
 from pyrosync.domain.ports.repositories import (
     MedallionDatabaseSinkPort,
     PartitionedParquetRepositoryPort,
@@ -217,8 +220,41 @@ def _partition_tuples_filter(
     return pl.any_horizontal(clauses) if clauses else pl.lit(False)
 
 
+class TrackedParquetRepositoryProtocol(Protocol):
+    """Repository protocol supporting partition-tracked atomic Parquet commits."""
+
+    def scan(
+        self,
+        dataset_name: str,
+        columns: Sequence[str] | None = None,
+        filters: pl.Expr | None = None,
+        expected_arrow_schema: pa.Schema | None = None,
+    ) -> pl.LazyFrame: ...
+
+    def scan_partitions(
+        self,
+        dataset_name: str,
+        partition_cols: Sequence[str],
+        partitions: Sequence[tuple[str | int, ...]],
+        columns: Sequence[str] | None = None,
+        filters: pl.Expr | None = None,
+        expected_arrow_schema: pa.Schema | None = None,
+    ) -> pl.LazyFrame: ...
+
+    def write_partitioned_atomic_tracked(
+        self,
+        lf: pl.LazyFrame,
+        dataset_name: str,
+        partition_cols: Sequence[str],
+        expected_arrow_schema: pa.Schema,
+        run_id: str,
+        replace_partitions: bool = True,
+        target_partitions: Sequence[tuple[str | int, ...]] | None = None,
+    ) -> tuple[int, tuple[tuple[str | int, ...], ...]]: ...
+
+
 class PostgresMedallionSink(MedallionDatabaseSinkPort):
-    """Streaming PostgreSQL / Neon sink replacing partitions via parameterized DELETE + COPY."""
+    """Streaming PostgreSQL / Neon sink replacing partitions via parameterized DELETE + CSV COPY."""
 
     def __init__(
         self,
@@ -227,6 +263,8 @@ class PostgresMedallionSink(MedallionDatabaseSinkPort):
         connect_fn: Callable[..., Any] | None = None,
         batch_size: int = 5000,
         connect_timeout: int = 15,
+        recreate_on_schema_drift: bool = False,
+        dataset_specs: Mapping[str, MedallionDatasetSpec] | None = None,
     ) -> None:
         clean_dsn = dsn.strip()
         if not clean_dsn:
@@ -238,6 +276,8 @@ class PostgresMedallionSink(MedallionDatabaseSinkPort):
         self._connect_fn = connect_fn or psycopg.connect
         self._batch_size = batch_size
         self._connect_timeout = connect_timeout
+        self._recreate_on_schema_drift = recreate_on_schema_drift
+        self._specs = dataset_specs if dataset_specs is not None else MEDALLION_DATASET_SPECS
         self._conn: Any | None = None
         self._ensured_tables: set[tuple[str, str]] = set()
 
@@ -274,6 +314,25 @@ class PostgresMedallionSink(MedallionDatabaseSinkPort):
         if (db_schema, dataset_name) in self._ensured_tables:
             return
         cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(db_schema)))
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position",
+            (db_schema, dataset_name),
+        )
+        existing_cols = [str(row[0]) for row in cur.fetchall()]
+        expected_cols = list(arrow_schema.names)
+        if existing_cols and existing_cols != expected_cols:
+            if not self._recreate_on_schema_drift:
+                raise SchemaDriftError(
+                    f"Schema drift detected on {db_schema}.{dataset_name}: "
+                    f"existing={existing_cols}, expected={expected_cols}"
+                )
+            cur.execute(
+                sql.SQL("DROP TABLE IF EXISTS {}.{} CASCADE").format(
+                    sql.Identifier(db_schema), sql.Identifier(dataset_name)
+                )
+            )
+
         cur.execute(build_create_table_sql(db_schema, dataset_name, arrow_schema))
         if partition_cols:
             idx_name = f"idx_{db_schema}_{dataset_name}_part"
@@ -323,20 +382,21 @@ class PostgresMedallionSink(MedallionDatabaseSinkPort):
                     col_ids = sql.SQL(", ").join(
                         sql.Identifier(name) for name in arrow_schema.names
                     )
-                    copy_sql = sql.SQL("COPY {}.{} ({}) FROM STDIN").format(
+                    copy_sql = sql.SQL("COPY {}.{} ({}) FROM STDIN (FORMAT csv, NULL '')").format(
                         sql.Identifier(db_schema),
                         sql.Identifier(dataset_name),
                         col_ids,
                     )
                     with cur.copy(copy_sql) as copy:
                         for batch_df in df.iter_slices(self._batch_size):
-                            for row in batch_df.iter_rows():
-                                copy.write_row(row)
+                            csv_buf = io.BytesIO()
+                            batch_df.write_csv(csv_buf, include_header=False, null_value="")
+                            copy.write(csv_buf.getvalue())
                             rows_synced += batch_df.height
             conn.commit()
             self._ensured_tables.add((db_schema, dataset_name))
             return rows_synced
-        except (psycopg.OperationalError, psycopg.InterfaceError):
+        except (psycopg.OperationalError, psycopg.InterfaceError, SchemaDriftError):
             with contextlib.suppress(Exception):
                 conn.rollback()
             raise
@@ -357,7 +417,7 @@ class PostgresMedallionSink(MedallionDatabaseSinkPort):
         lf: pl.LazyFrame,
     ) -> int:
         """Replaces touched partitions (or truncates unpartitioned tables) and streams COPY rows."""
-        spec = MEDALLION_DATASET_SPECS.get(dataset_name)
+        spec = self._specs.get(dataset_name)
         if spec is None:
             raise ConfigurationError(
                 f"Unknown Medallion dataset {dataset_name!r} for Postgres sync"
@@ -390,16 +450,89 @@ class PostgresMedallionSink(MedallionDatabaseSinkPort):
                     ) from exc
         return 0
 
+    def prune_expired_hot_windows(
+        self,
+        as_of_date: date,
+        *,
+        detections_days: int = 30,
+        events_days: int = 90,
+        grid_alerts_days: int = 7,
+        forecasts_days: int = 7,
+    ) -> dict[str, int]:
+        """Enforces bounded TTL retention across hot Gold PostgreSQL tables."""
+        det_cutoff_key = int((as_of_date - timedelta(days=detections_days)).strftime("%Y%m%d"))
+        grid_cutoff_key = int((as_of_date - timedelta(days=grid_alerts_days)).strftime("%Y%m%d"))
+        event_cutoff_dt = datetime.combine(
+            as_of_date - timedelta(days=events_days), time.min, tzinfo=UTC
+        )
+        fc_cutoff_date = as_of_date - timedelta(days=forecasts_days)
+
+        statements: list[tuple[str, sql.Composed, tuple[Any, ...]]] = [
+            (
+                "fact_fire_detections",
+                sql.SQL("DELETE FROM {}.{} WHERE {} < %s").format(
+                    sql.Identifier("gold"),
+                    sql.Identifier("fact_fire_detections"),
+                    sql.Identifier("date_key"),
+                ),
+                (det_cutoff_key,),
+            ),
+            (
+                "dim_fire_event",
+                sql.SQL("DELETE FROM {}.{} WHERE {} <> %s AND {} < %s").format(
+                    sql.Identifier("gold"),
+                    sql.Identifier("dim_fire_event"),
+                    sql.Identifier("shard_id"),
+                    sql.Identifier("end_datetime_utc"),
+                ),
+                (SENTINEL_SHARD_ID, event_cutoff_dt),
+            ),
+            (
+                "fact_grid_daily_fire_state",
+                sql.SQL("DELETE FROM {}.{} WHERE {} < %s").format(
+                    sql.Identifier("gold"),
+                    sql.Identifier("fact_grid_daily_fire_state"),
+                    sql.Identifier("date_key"),
+                ),
+                (grid_cutoff_key,),
+            ),
+            (
+                "ml_hotspot_forecasts",
+                sql.SQL("DELETE FROM {}.{} WHERE {} < %s").format(
+                    sql.Identifier("gold"),
+                    sql.Identifier("ml_hotspot_forecasts"),
+                    sql.Identifier("target_date"),
+                ),
+                (fc_cutoff_date,),
+            ),
+        ]
+
+        deleted: dict[str, int] = {}
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cur:
+                for table_name, stmt, params in statements:
+                    cur.execute(stmt, params)
+                    deleted[table_name] = max(0, int(getattr(cur, "rowcount", 0) or 0))
+            conn.commit()
+            return deleted
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                conn.rollback()
+            raise PersistenceError(
+                f"PostgreSQL hot-window pruning failed ({self._safe_dsn}): {type(exc).__name__}"
+            ) from exc
+
     def close(self) -> None:
         self._reset_connection()
 
 
 class MirroringPartitionedParquetRepository(PartitionedParquetRepositoryPort):
-    """Wraps AtomicPartitionedParquetRepository and mirrors committed partitions to SQL sink."""
+    """Wraps a tracked Parquet repository and mirrors committed partitions to SQL sink."""
 
     def __init__(
         self,
-        inner: AtomicPartitionedParquetRepository,
+        inner: TrackedParquetRepositoryProtocol | AtomicPartitionedParquetRepository,
         db_sink: MedallionDatabaseSinkPort,
     ) -> None:
         self._inner = inner
