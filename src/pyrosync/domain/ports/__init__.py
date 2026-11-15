@@ -1,9 +1,13 @@
 """Segregated Hexagonal ABC ports for PyroSync."""
 
 from pyrosync.domain.ports.auth import AuthProviderPort
-from pyrosync.domain.ports.checkpoints import CheckpointStorePort
+from pyrosync.domain.ports.checkpoints import CheckpointStorePort, TileCacheLedgerPort
 from pyrosync.domain.ports.decoders import RasterSwathDecoderPort, SpatialTileResolverPort
-from pyrosync.domain.ports.extractors import DataAvailabilityPort, DataExtractorPort
+from pyrosync.domain.ports.extractors import (
+    DataAvailabilityPort,
+    DataExtractorPort,
+    GlobalBatchExtractorPort,
+)
 from pyrosync.domain.ports.harmonization import (
     FireEventClusteringStrategyPort,
     FrpCalibrationStrategy,
@@ -13,10 +17,12 @@ from pyrosync.domain.ports.harmonization import (
 )
 from pyrosync.domain.ports.rate_limiter import RateLimiterPort
 from pyrosync.domain.ports.repositories import (
+    HotTierSyncPolicyPort,
     PartitionedParquetRepositoryPort,
     QuarantineSinkPort,
     RawBlobStorePort,
 )
+from pyrosync.domain.ports.sharding import ShardRegistryPort
 from pyrosync.domain.ports.telemetry import MetricsCollectorPort, TelemetryLoggerPort
 from pyrosync.domain.ports.transformers import SilverTransformerPort
 
@@ -27,16 +33,20 @@ __all__ = [
     "DataExtractorPort",
     "FireEventClusteringStrategyPort",
     "FrpCalibrationStrategy",
+    "GlobalBatchExtractorPort",
     "GoldMartBuilderPort",
+    "HotTierSyncPolicyPort",
     "MetricsCollectorPort",
     "PartitionedParquetRepositoryPort",
     "QuarantineSinkPort",
     "RateLimiterPort",
     "RasterSwathDecoderPort",
     "RawBlobStorePort",
+    "ShardRegistryPort",
     "SilverTransformerPort",
     "SpatialGridStrategyPort",
     "SpatialTileResolverPort",
     "TelemetryLoggerPort",
     "TemporalReconciliationStrategy",
+    "TileCacheLedgerPort",
 ]

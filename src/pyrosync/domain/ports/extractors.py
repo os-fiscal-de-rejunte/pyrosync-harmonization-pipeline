@@ -7,7 +7,7 @@ from datetime import date
 
 import polars as pl
 
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import GlobalWorkUnit, RegionSpec
 from pyrosync.domain.models.enums import ProcessingTier, SourceAPI
 from pyrosync.domain.models.value_objects import DateWindow, IngestionAudit, SpatialTile
 
@@ -31,6 +31,23 @@ class DataExtractorPort(ABC):
         run_id: str,
     ) -> tuple[pl.LazyFrame, IngestionAudit]:
         """Extracts a single bounded space-time partition into Bronze LazyFrame + audit."""
+
+
+class GlobalBatchExtractorPort(ABC):
+    """Port implemented by global tile/band fan-out extractors emitting multi-shard LazyFrames."""
+
+    @property
+    @abstractmethod
+    def source_api(self) -> SourceAPI:
+        """Identifies the external NASA API handled by this global extractor."""
+
+    @abstractmethod
+    async def extract_global_batch(
+        self,
+        unit: GlobalWorkUnit,
+        run_id: str,
+    ) -> tuple[pl.LazyFrame, IngestionAudit]:
+        """Extracts one global work unit into a shard-tagged Bronze LazyFrame + audit."""
 
 
 class DataAvailabilityPort(ABC):

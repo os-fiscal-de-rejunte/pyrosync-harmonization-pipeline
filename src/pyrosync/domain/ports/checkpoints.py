@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from datetime import date
 
 from pyrosync.domain.models.entities import PartitionWatermark
 from pyrosync.domain.models.enums import SensorFamily, SourceAPI, WorkUnitStatus
@@ -73,3 +74,55 @@ class CheckpointStorePort(ABC):
         status: str,
     ) -> None:
         """Persists AppEEARS task_id immediately upon submission before polling."""
+
+
+class TileCacheLedgerPort(ABC):
+    """Segregated port for atomic tile granule deduplication and continental AppEEARS cursors."""
+
+    @abstractmethod
+    def has_tile_granule(self, tile_id: str, product: str, obs_date: date) -> bool:
+        """Returns True when tile_granules records a completed granule for (tile, product, date)."""
+
+    @abstractmethod
+    def claim_tile_granule(
+        self,
+        tile_id: str,
+        product: str,
+        obs_date: date,
+        source_uri: str,
+        status: WorkUnitStatus,
+    ) -> bool:
+        """Atomically claims a tile granule; returns False if already claimed or completed."""
+
+    @abstractmethod
+    def mark_tile_granule_status(
+        self,
+        tile_id: str,
+        product: str,
+        obs_date: date,
+        status: WorkUnitStatus,
+        *,
+        sha256: str | None = None,
+        row_count: int = 0,
+    ) -> None:
+        """Updates tile_granules status, digest, and row count."""
+
+    @abstractmethod
+    def get_continental_appeears_task(
+        self,
+        continent_code: str,
+        year: int,
+        product: str,
+    ) -> tuple[str, str] | None:
+        """Returns (task_id, status) for a continental AppEEARS batch job, if recorded."""
+
+    @abstractmethod
+    def save_continental_appeears_task(
+        self,
+        continent_code: str,
+        year: int,
+        product: str,
+        task_id: str,
+        status: str,
+    ) -> None:
+        """Persists continental AppEEARS job submission cursor atomically."""

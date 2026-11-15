@@ -390,6 +390,24 @@ class MirroringPartitionedParquetRepository(PartitionedParquetRepositoryPort):
             expected_arrow_schema=expected_arrow_schema,
         )
 
+    def scan_partitions(
+        self,
+        dataset_name: str,
+        partition_cols: Sequence[str],
+        partitions: Sequence[tuple[str | int, ...]],
+        columns: Sequence[str] | None = None,
+        filters: pl.Expr | None = None,
+        expected_arrow_schema: pa.Schema | None = None,
+    ) -> pl.LazyFrame:
+        return self._inner.scan_partitions(
+            dataset_name=dataset_name,
+            partition_cols=partition_cols,
+            partitions=partitions,
+            columns=columns,
+            filters=filters,
+            expected_arrow_schema=expected_arrow_schema,
+        )
+
     def write_partitioned_atomic(
         self,
         lf: pl.LazyFrame,
