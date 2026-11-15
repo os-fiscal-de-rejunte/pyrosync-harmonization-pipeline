@@ -13,7 +13,7 @@ from shapely import intersects_xy, make_valid, prepare
 from shapely.geometry import box
 from shapely.ops import unary_union
 
-from backend.geografia import paises, regioes_administrativas
+from backend.geografia import paises_detalhados, regioes_administrativas
 
 URL = "https://firms.modaps.eosdis.nasa.gov/api"
 SENSORES = {
@@ -52,7 +52,7 @@ def selecionar_area(area, pais, regiao, regioes_configuradas):
     geometria_pais = None
     if pais:
         try:
-            nome_pais, geometria_pais = paises().obter(pais)
+            nome_pais, geometria_pais = paises_detalhados().obter(pais)
         except ValueError:
             raise HTTPException(404, "País não encontrado.") from None
         if not geometria_pais.is_valid:

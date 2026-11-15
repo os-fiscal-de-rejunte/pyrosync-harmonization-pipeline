@@ -8,6 +8,7 @@ from shapely import Point, STRtree
 from shapely.geometry import shape
 
 ARQUIVO = Path(__file__).parent / "recursos" / "natural_earth_50m_paises.geojson"
+ARQUIVO_PAISES_DETALHADOS = Path(__file__).parent / "recursos" / "natural_earth_10m_paises.zip"
 ARQUIVO_REGIOES = Path(__file__).parent / "recursos" / "natural_earth_10m_regioes.zip"
 
 
@@ -70,6 +71,35 @@ class Paises:
 @lru_cache(maxsize=1)
 def paises():
     return Paises()
+
+
+@lru_cache(maxsize=2)
+def carregar_pais_detalhado(arquivo, identificador):
+    with ZipFile(arquivo) as pacote:
+        return shape(json.loads(pacote.read(f"{identificador}.json")))
+
+
+class PaisesDetalhados:
+    def __init__(self, arquivo=ARQUIVO_PAISES_DETALHADOS):
+        self.arquivo = arquivo
+        with ZipFile(arquivo) as pacote:
+            registros = json.loads(pacote.read("index.json"))
+        self.indice = {}
+        for registro in registros:
+            for nome in registro["nomes"]:
+                self.indice.setdefault(normalizar(nome), registro)
+
+    def obter(self, nome):
+        registro = self.indice.get(normalizar(nome))
+        if registro is None:
+            raise ValueError("País não encontrado.")
+        geometria = carregar_pais_detalhado(self.arquivo, registro["id"])
+        return registro["nome"], geometria
+
+
+@lru_cache(maxsize=1)
+def paises_detalhados():
+    return PaisesDetalhados()
 
 
 class Regioes:

@@ -47,6 +47,17 @@ def test_area_pode_cruzar_antimeridiano():
     assert not intersects_xy(geometria, 0, 0)
 
 
+def test_ilhas_de_granada_permanecem_no_pais_e_na_regiao():
+    caixas, geometria, pais, regiao = calendario.selecionar_area(
+        None, "Grenada", "Carriacou and Petite Martinique", api.REGIOES_DETALHADAS
+    )
+    assert pais == "Grenada"
+    assert regiao == "Carriacou and Petite Martinique"
+    assert len(caixas) == 1
+    assert intersects_xy(geometria, -61.457, 12.482)
+    assert not intersects_xy(geometria, -61.75, 12.05)
+
+
 def test_leitura_do_firms_respeita_geometria_e_dia():
     csv = (
         "latitude,longitude,acq_date\n"
