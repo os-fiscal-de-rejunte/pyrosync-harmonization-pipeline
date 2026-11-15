@@ -312,8 +312,16 @@ class GoldDimensionBuilderUseCase:
             .with_columns(
                 plh3.str_to_int("h3_index").alias("h3_cell_sk"),
                 pl.lit(self._grid_res, dtype=pl.Int8).alias("grid_resolution"),
-                plh3.cell_to_parent("h3_index", 5).alias("h3_index_res5_parent"),
-                plh3.cell_to_parent("h3_index", 6).alias("h3_index_res6_parent"),
+                (
+                    plh3.cell_to_parent("h3_index", 5)
+                    if self._grid_res >= 5
+                    else pl.lit("0", dtype=pl.Utf8)
+                ).alias("h3_index_res5_parent"),
+                (
+                    plh3.cell_to_parent("h3_index", 6)
+                    if self._grid_res >= 6
+                    else pl.lit("0", dtype=pl.Utf8)
+                ).alias("h3_index_res6_parent"),
                 plh3.cell_to_lat("h3_index").alias("centroid_lat"),
                 plh3.cell_to_lng("h3_index").alias("centroid_lon"),
                 plh3.cell_area("h3_index", unit="km^2").alias("cell_area_km2"),

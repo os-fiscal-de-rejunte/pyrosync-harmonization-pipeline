@@ -1461,3 +1461,27 @@ async def test_reconciler_failure_does_not_advance_sp_watermark_and_runner_handl
         assert wm_after_abort is not None and wm_after_abort.sp_finalized_watermark == date(
             2025, 9, 2
         )
+
+
+def test_gold_dimension_builder_guards_res5_parent_expressions(
+    lakehouse_dirs: dict[str, Path],
+) -> None:
+    shard = _shard_fixture()
+    sensors = _sensors_fixture()
+    silver_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["silver"])
+    gold_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["gold"])
+
+    builder = GoldDimensionBuilderUseCase(silver_repo, gold_repo, grid_resolution=5)
+    builder.seed_conformed_dimensions([shard], sensors, 2025, 2025, "run-seed-res5")
+
+    h3_df = gold_repo.scan(
+        "dim_h3_cell", expected_arrow_schema=GOLD_DIM_H3_CELL_ARROW_SCHEMA
+    ).collect()
+    assert h3_df.height >= 2
+    assert h3_df.filter(pl.col("h3_cell_sk") == SENTINEL_H3_SK).height == 1
+
+    valid_rows = h3_df.filter(pl.col("h3_cell_sk") != SENTINEL_H3_SK)
+    assert valid_rows.height >= 1
+    assert set(valid_rows["grid_resolution"].to_list()) == {5}
+    assert set(valid_rows["h3_index_res6_parent"].to_list()) == {"0"}
+    assert valid_rows["h3_index_res5_parent"].to_list() == valid_rows["h3_index"].to_list()
