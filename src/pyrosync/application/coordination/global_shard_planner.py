@@ -20,14 +20,10 @@ from pyrosync.domain.policies.global_sharding import (
     CONTINENTAL_BBOXES,
     dem_degree_buckets_for_shards,
 )
+from pyrosync.domain.policies.global_sharding import (
+    GLOBAL_LON_BANDS as GLOBAL_LON_BANDS,
+)
 from pyrosync.domain.ports.sharding import ShardRegistryPort
-
-GLOBAL_LON_BANDS: dict[str, GeoSpan] = {
-    "band_w180_w090": GeoSpan(west=-180.0, south=-90.0, east=-90.0, north=90.0),
-    "band_w090_e000": GeoSpan(west=-90.0, south=-90.0, east=0.0, north=90.0),
-    "band_e000_e090": GeoSpan(west=0.0, south=-90.0, east=90.0, north=90.0),
-    "band_e090_e180": GeoSpan(west=90.0, south=-90.0, east=180.0, north=90.0),
-}
 
 
 def _global_unit_id(

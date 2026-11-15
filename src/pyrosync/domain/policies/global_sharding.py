@@ -23,6 +23,13 @@ CONTINENTAL_BBOXES: dict[str, BoundingBox] = {
     "OC": BoundingBox(110.0, -48.0, 180.0, -5.0),
 }
 
+GLOBAL_LON_BANDS: dict[str, GeoSpan] = {
+    "band_w180_w090": GeoSpan(west=-180.0, south=-90.0, east=-90.0, north=90.0),
+    "band_w090_e000": GeoSpan(west=-90.0, south=-90.0, east=0.0, north=90.0),
+    "band_e000_e090": GeoSpan(west=0.0, south=-90.0, east=90.0, north=90.0),
+    "band_e090_e180": GeoSpan(west=90.0, south=-90.0, east=180.0, north=90.0),
+}
+
 
 def resolve_shard_id_expr(lat_col: str, lon_col: str, shard_res: int = 1) -> pl.Expr:
     """Vectorized Polars expression assigning each point to its H3 Res-1 shard ID."""

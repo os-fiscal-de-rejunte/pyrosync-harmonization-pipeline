@@ -39,6 +39,7 @@ from pyrosync.domain.models.enums import (
     WorkUnitStatus,
 )
 from pyrosync.domain.models.value_objects import IngestionAudit, ShardScope
+from pyrosync.domain.policies.global_sharding import GLOBAL_LON_BANDS
 from pyrosync.domain.ports.checkpoints import CheckpointStorePort
 from pyrosync.domain.ports.extractors import DataExtractorPort, GlobalBatchExtractorPort
 from pyrosync.domain.ports.repositories import PartitionedParquetRepositoryPort
@@ -104,6 +105,7 @@ def _replace_predicate(
     sensors: Sequence[SensorSpec],
     target_shards: Sequence[str] = (),
     tile_id: str | None = None,
+    only_non_sp: bool = False,
 ) -> pl.Expr:
     obs_date_expr = _bronze_obs_date_expr(dataset_name)
     in_window = (obs_date_expr >= pl.lit(window_start, dtype=pl.Date)) & (
@@ -115,7 +117,16 @@ def _replace_predicate(
         norm_tile = tile_id.strip().lower() if tile_id else ""
         if norm_tile and not norm_tile.startswith("global"):
             in_window = in_window & (pl.col("tile_id") == norm_tile)
+    if only_non_sp:
+        in_window = in_window & (pl.col("processing_tier") != pl.lit(ProcessingTier.SP.value))
     if dataset_name == "bronze_firms_hotspots":
+        if tile_id and tile_id in GLOBAL_LON_BANDS:
+            span = GLOBAL_LON_BANDS[tile_id]
+            in_window = (
+                in_window
+                & (pl.col("longitude").cast(pl.Float64) >= span.west)
+                & (pl.col("longitude").cast(pl.Float64) <= span.east)
+            )
         if tier == ProcessingTier.SP:
             products: set[str] = {product}
             for sensor in sensors:
@@ -173,22 +184,25 @@ def _collect_unit_obs_bounds(
 
 
 def _resolved_unit_window(
+    dataset_name: str,
     unit: GlobalWorkUnit,
     prod_bounds: Mapping[str, tuple[date, date]],
     tile_bounds: Mapping[tuple[str, str], tuple[date, date]],
-) -> tuple[date, date]:
+) -> tuple[date, date, bool]:
     norm_tile = (unit.tile_id or "").strip().lower()
     if (
-        norm_tile
+        dataset_name == "bronze_compact_mask_cells"
+        and norm_tile
         and not norm_tile.startswith("global")
-        and (unit.product, norm_tile) in tile_bounds
     ):
-        lo, hi = tile_bounds[(unit.product, norm_tile)]
-    elif unit.product in prod_bounds:
+        if (unit.product, norm_tile) in tile_bounds:
+            lo, hi = tile_bounds[(unit.product, norm_tile)]
+            return lo, hi, True
+        return unit.window.start, unit.window.end, False
+    if unit.product in prod_bounds:
         lo, hi = prod_bounds[unit.product]
-    else:
-        return unit.window.start, unit.window.end
-    return min(unit.window.start, lo), max(unit.window.end, hi)
+        return min(unit.window.start, lo), max(unit.window.end, hi), True
+    return unit.window.start, unit.window.end, False
 
 
 def _replace_predicate_for_unit(
@@ -599,9 +613,16 @@ class BronzeIngestionUseCase:
                         sensors=self._sensors,
                         target_shards=u.target_shards,
                         tile_id=u.tile_id,
+                        only_non_sp=(
+                            dataset_name == "bronze_compact_mask_cells"
+                            and u.tier == ProcessingTier.SP
+                            and not has_rows
+                        ),
                     )
                     for u, _ in succeeded_entries
-                    for w_start, w_end in [_resolved_unit_window(u, prod_bounds, tile_bounds)]
+                    for w_start, w_end, has_rows in [
+                        _resolved_unit_window(dataset_name, u, prod_bounds, tile_bounds)
+                    ]
                 ]
 
                 # Scan existing SP candidate shard-months so empty SP clears superseded NRT rows.
@@ -609,7 +630,9 @@ class BronzeIngestionUseCase:
                 if sp_units:
                     sp_candidates: set[tuple[str | int, ...]] = set()
                     for u in sp_units:
-                        w_start, w_end = _resolved_unit_window(u, prod_bounds, tile_bounds)
+                        w_start, w_end, _ = _resolved_unit_window(
+                            dataset_name, u, prod_bounds, tile_bounds
+                        )
                         months = iter_month_windows(w_start, w_end)
                         for sid in u.target_shards or target_shard_ids:
                             for yr, mo, _ in months:
@@ -626,9 +649,16 @@ class BronzeIngestionUseCase:
                             sensors=self._sensors,
                             target_shards=u.target_shards,
                             tile_id=u.tile_id,
+                            only_non_sp=(
+                                dataset_name == "bronze_compact_mask_cells"
+                                and u.tier == ProcessingTier.SP
+                                and not has_rows
+                            ),
                         )
                         for u in sp_units
-                        for w_start, w_end in [_resolved_unit_window(u, prod_bounds, tile_bounds)]
+                        for w_start, w_end, has_rows in [
+                            _resolved_unit_window(dataset_name, u, prod_bounds, tile_bounds)
+                        ]
                     ]
                     sp_hit_df = (
                         self._bronze.scan_partitions(
