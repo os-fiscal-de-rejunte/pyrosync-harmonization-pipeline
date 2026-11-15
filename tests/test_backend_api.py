@@ -63,13 +63,32 @@ def test_celula_nao_observada_nao_vira_zero(monkeypatch):
     assert celula["properties"]["total_detections_raw"] is None
 
 
-def test_focos_ignora_regioes_de_fixture_por_padrao():
+def test_focos_globais_usam_particoes_sem_exigir_regiao_antiga():
     sql, parametros, _, _ = api.query_focos(
         "curated", date(2025, 9, 1), date(2025, 9, 2), None, None, None, None, None
     )
     assert "gold.fact_fire_detections" in sql
-    assert "cerrado_mini" not in parametros[0]
-    assert "cerrado_matopiba" in parametros[0]
+    assert "e.region_id" not in sql
+    assert parametros[:4] == [2025, 9, 2025, 9]
+
+
+def test_focos_regionais_incluem_shard_do_ponto_e_limitam_area():
+    sql, parametros, _, _ = api.query_focos(
+        "curated", date(2025, 9, 1), date(2025, 9, 2), None, None,
+        "cerrado_matopiba", None, None,
+    )
+    assert "e.shard_id = ANY(%s)" in sql
+    assert h3.latlng_to_cell(-7.10659, -44.76849, 1) in parametros[4]
+    assert parametros[-4:] == [-48.5, -42.5, -12.0, -5.5]
+
+
+def test_filtros_particao_cobrem_limites_mensais():
+    sql, parametros = api.filtros_particao(
+        "e", date(2024, 12, 31), date(2025, 1, 1), (-45.0, -8.0, -44.0, -7.0)
+    )
+    assert "e.shard_id = ANY(%s)" in sql
+    assert parametros[:4] == [2024, 12, 2025, 1]
+    assert h3.latlng_to_cell(-7.5, -44.5, 1) in parametros[4]
 
 
 def test_regiao_e_area_invalidas_sao_rejeitadas():

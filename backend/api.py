@@ -93,6 +93,37 @@ def regioes(regiao):
     return [regiao] if regiao else list(REGIOES)
 
 
+def limites_da_regiao(limites, regiao):
+    regioes(regiao)
+    if not regiao:
+        return limites
+    bbox = REGIOES_DETALHADAS[regiao]["bbox"]
+    return (
+        max(limites[0], bbox["west"]),
+        max(limites[1], bbox["south"]),
+        min(limites[2], bbox["east"]),
+        min(limites[3], bbox["north"]),
+    )
+
+
+def filtros_particao(alias, inicio, fim, limites):
+    condicoes = [f"({alias}.year, {alias}.month) >= (%s, %s)",
+                 f"({alias}.year, {alias}.month) <= (%s, %s)"]
+    parametros = [inicio.year, inicio.month, fim.year, fim.month]
+    oeste, sul, leste, norte = limites
+    if oeste >= leste or sul >= norte:
+        particoes = []
+    elif leste - oeste >= 180:
+        particoes = None
+    else:
+        poligono = h3.LatLngPoly([(sul, oeste), (sul, leste), (norte, leste), (norte, oeste)])
+        particoes = h3.h3shape_to_cells_experimental(poligono, 1, contain="overlap")
+    if particoes is not None:
+        condicoes.append(f"{alias}.shard_id = ANY(%s)")
+        parametros.append(particoes)
+    return " AND ".join(condicoes), parametros
+
+
 def percorrer(consulta_sql, parametros):
     try:
         with consulta() as cursor:
@@ -151,6 +182,8 @@ def listar_regioes():
 def query_focos(camada, inicio, fim, pais, area, regiao, sensor, processamento):
     desde, ate = datas(inicio, fim)
     limites, nome_pais, geometria = area_consulta(area, pais)
+    limites = limites_da_regiao(limites, regiao)
+    filtro_particao, parametros = filtros_particao("e", inicio, fim, limites)
     if camada == "cleaned":
         fonte = "silver.silver_firms_detections e"
         join = ""
@@ -163,10 +196,10 @@ def query_focos(camada, inicio, fim, pais, area, regiao, sensor, processamento):
         ordem = "e.acq_datetime_utc,e.latitude,e.longitude,e.detection_sk"
     consulta_sql = (
         f"SELECT e.*, {familia} AS sensor_familia FROM {fonte}{join} "
-        "WHERE e.region_id = ANY(%s) AND e.acq_datetime_utc >= %s AND e.acq_datetime_utc < %s "
+        f"WHERE {filtro_particao} AND e.acq_datetime_utc >= %s AND e.acq_datetime_utc < %s "
         "AND e.longitude >= %s AND e.longitude <= %s AND e.latitude >= %s AND e.latitude <= %s"
     )
-    parametros = [regioes(regiao), desde, ate, limites[0], limites[2], limites[1], limites[3]]
+    parametros.extend([desde, ate, limites[0], limites[2], limites[1], limites[3]])
     if sensor:
         consulta_sql += f" AND {familia} = %s"
         parametros.append(sensor)
@@ -241,24 +274,26 @@ def celulas(
 ):
     datas(inicio, fim)
     limites, nome_pais, geometria = area_consulta(area, pais)
-    sql = """SELECT f.*, c.h3_index_res7,c.centroid_lat AS latitude,c.centroid_lon AS longitude,
+    limites = limites_da_regiao(limites, regiao)
+    filtro_particao, parametros = filtros_particao("f", inicio, fim, limites)
+    sql = f"""SELECT f.*, c.h3_index AS h3_index_res7,
+                    c.centroid_lat AS latitude,c.centroid_lon AS longitude,
                     w.t2m_c,w.rh2m_pct,w.ws10m_ms,w.prectotcorr_mm_day,w.gwettop_frac,w.gwetroot_frac
              FROM gold.fact_grid_daily_fire_state f
-             JOIN gold.dim_h3_cell c ON c.h3_cell_sk=f.h3_cell_sk AND c.region_id=f.region_id
-             LEFT JOIN gold.dim_weather w ON w.weather_key=f.weather_key
-             WHERE f.region_id = ANY(%s) AND f.date_key >= %s AND f.date_key <= %s
+             JOIN gold.dim_h3_cell c ON c.h3_cell_sk=f.h3_cell_sk AND c.shard_id=f.shard_id
+             LEFT JOIN gold.dim_weather w ON w.weather_key=f.weather_key AND w.shard_id=f.shard_id
+             WHERE {filtro_particao} AND f.date_key >= %s AND f.date_key <= %s
                AND c.centroid_lon >= %s AND c.centroid_lon <= %s
                AND c.centroid_lat >= %s AND c.centroid_lat <= %s
-             ORDER BY f.date_key,f.region_id,c.h3_index_res7"""
-    parametros = [
-        regioes(regiao),
+             ORDER BY f.date_key,f.shard_id,c.h3_index"""
+    parametros.extend([
         int(inicio.strftime("%Y%m%d")),
         int(fim.strftime("%Y%m%d")),
         limites[0],
         limites[2],
         limites[1],
         limites[3],
-    ]
+    ])
     feicoes = []
     encontrados = 0
     mais = False
