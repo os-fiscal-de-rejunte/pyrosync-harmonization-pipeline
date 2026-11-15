@@ -6,6 +6,12 @@ from pyrosync.domain.policies.frp_calibration import (
     calibrated_frp_expr,
     frp_density_expr,
 )
+from pyrosync.domain.policies.global_sharding import (
+    boundary_geo_span_from_h3,
+    resolve_shard_id_expr,
+    shard_halo_ids,
+    shard_owner_for_cell,
+)
 from pyrosync.domain.policies.observation_mask import (
     DEFAULT_CLEAR_LAND_THRESHOLD,
     DEFAULT_MIN_IPW_CLEAR_FRACTION,
@@ -55,6 +61,7 @@ __all__ = [
     "VIIRS_NADIR_AREA_KM2",
     "_region_to_h3_poly",
     "above_modis_equiv_mdl_expr",
+    "boundary_geo_span_from_h3",
     "calibrated_frp_expr",
     "classify_diurnal_window",
     "classify_observation_status_expr",
@@ -73,6 +80,9 @@ __all__ = [
     "modis_qa_is_water_expr",
     "pixel_area_km2_expr",
     "reconcile_sp_and_nrt_lazy",
+    "resolve_shard_id_expr",
+    "shard_halo_ids",
+    "shard_owner_for_cell",
     "viirs_aggregation_zone_expr",
     "vnp14a1_qa_has_adjacent_cloud_expr",
     "vnp14a1_qa_has_adjacent_water_expr",

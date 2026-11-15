@@ -22,6 +22,12 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture(autouse=True)
+def _isolate_cwd_from_repo_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevents tests from reading a developer's live .env or touching workspace ./data."""
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def lakehouse_dirs(tmp_path: Path) -> dict[str, Path]:
     """Creates an isolated temporary Medallion lakehouse directory layout."""

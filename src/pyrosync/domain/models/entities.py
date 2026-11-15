@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
-from pyrosync.domain.models.enums import SensorFamily
-from pyrosync.domain.models.value_objects import BoundingBox
+from pyrosync.domain.models.enums import ProcessingTier, SensorFamily, SourceAPI
+from pyrosync.domain.models.value_objects import BoundingBox, DateWindow, GeoSpan
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,3 +79,37 @@ class PartitionWatermark:
     nrt_watermark: date | None
     last_availability_max_sp: date | None
     updated_at_utc: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class SpatialShardSpec:
+    """Planetary H3 execution shard metadata and neighbor topology."""
+
+    shard_id: str
+    shard_resolution: int
+    center_lat: float
+    center_lon: float
+    span: GeoSpan
+    neighbor_shard_ids: tuple[str, ...]
+    intersecting_tile_ids: tuple[str, ...]
+    is_land_bearing: bool
+    is_polar_ice: bool
+
+    def __post_init__(self) -> None:
+        if not self.shard_id:
+            raise ValueError("shard_id must be non-empty")
+        if not 0 <= self.shard_resolution <= 15:
+            raise ValueError(f"Invalid H3 shard_resolution: {self.shard_resolution}")
+
+
+@dataclass(frozen=True, slots=True)
+class GlobalWorkUnit:
+    """Decoupled global ingestion or processing work unit mapped to target shards."""
+
+    unit_id: str
+    source_api: SourceAPI
+    product: str
+    tier: ProcessingTier
+    window: DateWindow
+    tile_id: str | None
+    target_shards: tuple[str, ...]
