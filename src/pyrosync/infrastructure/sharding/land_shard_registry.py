@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from shapely.geometry import MultiPolygon, Polygon
 
 from pyrosync.domain.exceptions import ConfigurationError
 from pyrosync.domain.models.entities import AoiPresetSpec, SpatialShardSpec
-from pyrosync.domain.models.value_objects import GeoSpan
+from pyrosync.domain.models.value_objects import BoundingBox, GeoSpan
 from pyrosync.domain.policies.global_sharding import (
     boundary_geo_span_from_h3,
     preset_covering_shard_ids,
@@ -534,15 +535,19 @@ class LandShardRegistry(ShardRegistryPort):
     def shards_for_bbox(self, span: GeoSpan) -> tuple[SpatialShardSpec, ...]:
         matched_ids: set[str] = set()
         steps = 7
-        for box in span.split_antimeridian():
-            poly = geojson_or_bbox_to_h3_poly(box, None)
-            matched_ids.update(str(c) for c in h3.polygon_to_cells(poly, self._shard_resolution))
-            for i in range(steps):
-                lat = box.south + (box.north - box.south) * (i / (steps - 1))
-                for j in range(steps):
-                    lon = box.west + (box.east - box.west) * (j / (steps - 1))
-                    norm_lon = -180.0 if lon >= 180.0 else lon
-                    matched_ids.add(str(h3.latlng_to_cell(lat, norm_lon, self._shard_resolution)))
+        for antimeridian_box in span.split_antimeridian():
+            for box in _split_long_box(antimeridian_box):
+                poly = geojson_or_bbox_to_h3_poly(box, None)
+                matched_ids.update(
+                    str(c) for c in h3.polygon_to_cells(poly, self._shard_resolution)
+                )
+                for i in range(steps):
+                    lat = box.south + (box.north - box.south) * (i / (steps - 1))
+                    for j in range(steps):
+                        lon = box.west + (box.east - box.west) * (j / (steps - 1))
+                        norm_lon = -180.0 if lon >= 180.0 else lon
+                        cell = str(h3.latlng_to_cell(lat, norm_lon, self._shard_resolution))
+                        matched_ids.add(cell)
         return tuple(self._by_id[sid] for sid in sorted(matched_ids) if sid in self._by_id)
 
     def shards_for_preset(self, preset: AoiPresetSpec) -> tuple[SpatialShardSpec, ...]:
@@ -573,3 +578,21 @@ class LandShardRegistry(ShardRegistryPort):
 
     def shards_for_tile(self, tile_id: str) -> tuple[str, ...]:
         return self._shards_by_tile.get(tile_id, ())
+
+
+def _split_long_box(box: BoundingBox, max_lon_span: float = 90.0) -> list[BoundingBox]:
+    """Slice wide longitude boxes into <=90 deg segments so H3 edges stay convex."""
+    lon_span = box.east - box.west
+    if lon_span <= max_lon_span:
+        return [box]
+    n_slices = math.ceil(lon_span / max_lon_span)
+    step = lon_span / n_slices
+    return [
+        BoundingBox(
+            west=box.west + idx * step,
+            south=box.south,
+            east=box.east if idx == n_slices - 1 else box.west + (idx + 1) * step,
+            north=box.north,
+        )
+        for idx in range(n_slices)
+    ]

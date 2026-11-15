@@ -125,6 +125,15 @@ def test_land_shard_registry_presets_and_antimeridian_bbox(tmp_path: Path) -> No
     assert fiji_shards
     assert str(h3.latlng_to_cell(-17.8, 178.0, 1)) in {s.shard_id for s in fiji_shards}
 
+    polar_span = GeoSpan(west=-180.0, south=65.0, east=180.0, north=80.0)
+    polar_shards = registry.shards_for_bbox(polar_span)
+    polar_ids = {s.shard_id for s in polar_shards}
+    assert polar_ids
+    assert str(h3.latlng_to_cell(72.0, -40.0, 1)) in polar_ids
+    assert str(h3.latlng_to_cell(70.0, 100.0, 1)) in polar_ids
+    assert str(h3.latlng_to_cell(68.0, -150.0, 1)) in polar_ids
+    assert str(h3.latlng_to_cell(0.0, -140.0, 1)) not in polar_ids
+
 
 def test_sinusoidal_h3_lut_store_shape_keyed_isolation_and_accuracy(tmp_path: Path) -> None:
     assert parse_tile_id("h12v10") == (12, 10)
