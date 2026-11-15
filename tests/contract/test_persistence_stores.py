@@ -19,13 +19,13 @@ def test_quarantine_sink_empty_short_circuit_and_streaming_write(
 ) -> None:
     sink = QuarantineSink(lakehouse_dirs["quarantine"])
 
-    empty_lf = pl.DataFrame(schema={"region_id": pl.String, "quarantine_reason": pl.String}).lazy()
+    empty_lf = pl.DataFrame(schema={"shard_id": pl.String, "quarantine_reason": pl.String}).lazy()
     assert sink.write_quarantine(empty_lf, dataset_name="bronze_firms_hotspots", run_id="r0") == 0
     assert list(lakehouse_dirs["quarantine"].iterdir()) == []
 
     bad_lf = pl.DataFrame(
         {
-            "region_id": ["cerrado_matopiba", "pantanal_basin"],
+            "shard_id": ["81817ffffffffff", "81a8cffffffffff"],
             "quarantine_reason": ["non_negative_frp", "dtype_coercion_failed:latitude"],
         }
     ).lazy()
@@ -48,7 +48,7 @@ def test_quarantine_sink_empty_short_circuit_and_streaming_write(
     # Repeated (dataset_name, run_id) calls must append distinct part files without clobbering
     extra_lf = pl.DataFrame(
         {
-            "region_id": ["california_sierra"],
+            "shard_id": ["81283ffffffffff"],
             "quarantine_reason": ["missing_acq_time"],
         }
     ).lazy()
@@ -65,7 +65,7 @@ def test_quarantine_sink_empty_short_circuit_and_streaming_write(
 
     def _concurrent_write(idx: int) -> int:
         lf = pl.DataFrame(
-            {"region_id": ["cerrado_matopiba"], "quarantine_reason": [f"reason_{idx}"]}
+            {"shard_id": ["81817ffffffffff"], "quarantine_reason": [f"reason_{idx}"]}
         ).lazy()
         return sink.write_quarantine(lf, dataset_name="bronze_firms_hotspots", run_id="r2")
 

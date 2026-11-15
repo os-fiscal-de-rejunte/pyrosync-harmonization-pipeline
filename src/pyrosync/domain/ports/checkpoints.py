@@ -7,7 +7,7 @@ from datetime import date
 
 from pyrosync.domain.models.entities import PartitionWatermark
 from pyrosync.domain.models.enums import SensorFamily, SourceAPI, WorkUnitStatus
-from pyrosync.domain.models.value_objects import PartitionScope
+from pyrosync.domain.models.value_objects import ShardScope
 
 
 class CheckpointStorePort(ABC):
@@ -22,7 +22,7 @@ class CheckpointStorePort(ABC):
         self,
         unit_key: str,
         source_api: SourceAPI,
-        region_id: str,
+        shard_id: str,
         partition_key: str,
         status: WorkUnitStatus,
         *,
@@ -35,9 +35,9 @@ class CheckpointStorePort(ABC):
 
     @abstractmethod
     def get_watermark(
-        self, sensor_family: SensorFamily, region_id: str
+        self, sensor_family: SensorFamily, shard_id: str
     ) -> PartitionWatermark | None:
-        """Returns the persisted SP/NRT watermark for (sensor_family, region_id)."""
+        """Returns the persisted SP/NRT watermark for (sensor_family, shard_id)."""
 
     @abstractmethod
     def upsert_watermark(self, watermark: PartitionWatermark) -> None:
@@ -48,7 +48,7 @@ class CheckpointStorePort(ABC):
         self,
         layer: str,
         dataset_name: str,
-        scope: PartitionScope,
+        scope: ShardScope,
         manifest_hash: str,
         row_count: int,
         is_sp_finalized: bool,
@@ -56,7 +56,7 @@ class CheckpointStorePort(ABC):
         """Records committed partition metadata and SP finalization status."""
 
     @abstractmethod
-    def is_partition_finalized(self, layer: str, dataset_name: str, scope: PartitionScope) -> bool:
+    def is_partition_finalized(self, layer: str, dataset_name: str, scope: ShardScope) -> bool:
         """Returns True when the target partition is already committed as finalized SP."""
 
     @abstractmethod
@@ -68,7 +68,7 @@ class CheckpointStorePort(ABC):
         self,
         task_name: str,
         task_id: str,
-        region_id: str,
+        shard_id: str,
         product_bundle: str,
         date_window: str,
         status: str,

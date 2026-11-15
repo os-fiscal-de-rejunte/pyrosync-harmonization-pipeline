@@ -15,7 +15,7 @@ from shapely.geometry import shape
 
 from pyrosync.domain.contracts.arrow_schemas import BRONZE_APPEEARS_ARROW_SCHEMA
 from pyrosync.domain.exceptions import AuthenticationError, ConfigurationError, PyroSyncError
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SourceAPI
 from pyrosync.domain.models.value_objects import DateWindow, IngestionAudit, SpatialTile
 from pyrosync.domain.ports.auth import AuthProviderPort
@@ -39,36 +39,61 @@ _TERMINAL_FAILURE_STATUSES = frozenset({"error", "expired", "failed"})
 _T = TypeVar("_T")
 
 
-def _validated_epsg4326_polygon(region: RegionSpec) -> dict[str, Any]:
-    if region.geojson_polygon is not None:
-        raw_coords = region.geojson_polygon.get("coordinates")
-        if not isinstance(raw_coords, list) or not raw_coords:
+def validate_geojson_polygon(label: str, polygon: dict[str, Any]) -> dict[str, Any]:
+    """Validates an EPSG:4326 GeoJSON Polygon or MultiPolygon for closed valid rings."""
+    raw_coords = polygon.get("coordinates")
+    if not isinstance(raw_coords, list) or not raw_coords:
+        raise ConfigurationError(f"GeoJSON {label!r} missing coordinates")
+    geom_type = str(polygon.get("type", "Polygon"))
+    rings = (
+        [ring for poly_coords in raw_coords for ring in poly_coords]
+        if geom_type == "MultiPolygon"
+        else raw_coords
+    )
+    for ring in rings:
+        if not isinstance(ring, list) or len(ring) < 4 or ring[0] != ring[-1]:
             raise ConfigurationError(
-                f"Region {region.region_id!r} geojson_polygon missing coordinates"
+                f"GeoJSON {label!r} AOI polygon ring must be closed (EPSG:4326)"
             )
-        for ring in raw_coords:
-            if not isinstance(ring, list) or len(ring) < 4 or ring[0] != ring[-1]:
-                raise ConfigurationError(
-                    f"Region {region.region_id!r} AOI polygon ring must be closed (EPSG:4326)"
-                )
-        geom = shape(region.geojson_polygon)
-        if not geom.is_valid:
-            raise ConfigurationError(f"Region {region.region_id!r} GeoJSON polygon is invalid")
-        return region.geojson_polygon
+    geom = shape(polygon)
+    if not geom.is_valid:
+        raise ConfigurationError(f"GeoJSON {label!r} polygon is invalid")
+    return polygon
 
-    b = region.bbox
-    return {
-        "type": "Polygon",
+
+def _validated_epsg4326_polygon(shard: SpatialShardSpec) -> dict[str, Any]:
+    boxes = shard.span.split_antimeridian()
+    if len(boxes) == 1:
+        b = boxes[0]
+        poly: dict[str, Any] = {
+            "type": "Polygon",
+            "coordinates": [
+                [
+                    [b.west, b.south],
+                    [b.east, b.south],
+                    [b.east, b.north],
+                    [b.west, b.north],
+                    [b.west, b.south],
+                ]
+            ],
+        }
+        return validate_geojson_polygon(shard.shard_id, poly)
+    multi: dict[str, Any] = {
+        "type": "MultiPolygon",
         "coordinates": [
             [
-                [b.west, b.south],
-                [b.east, b.south],
-                [b.east, b.north],
-                [b.west, b.north],
-                [b.west, b.south],
+                [
+                    [b.west, b.south],
+                    [b.east, b.south],
+                    [b.east, b.north],
+                    [b.west, b.north],
+                    [b.west, b.south],
+                ]
             ]
+            for b in boxes
         ],
     }
+    return validate_geojson_polygon(shard.shard_id, multi)
 
 
 class AppeearsExtractor(DataExtractorPort):
@@ -129,7 +154,7 @@ class AppeearsExtractor(DataExtractorPort):
         self,
         task_name: str,
         task_id: str,
-        region_id: str,
+        shard_id: str,
         product: str,
         date_window_str: str,
     ) -> None:
@@ -145,16 +170,16 @@ class AppeearsExtractor(DataExtractorPort):
             status = str(status_resp.json().get("status", "")).strip().lower()
             if status == "done":
                 self._checkpoints.save_appeears_task(
-                    task_name, task_id, region_id, product, date_window_str, "done"
+                    task_name, task_id, shard_id, product, date_window_str, "done"
                 )
                 return
             if status in _TERMINAL_FAILURE_STATUSES:
                 self._checkpoints.save_appeears_task(
-                    task_name, task_id, region_id, product, date_window_str, status
+                    task_name, task_id, shard_id, product, date_window_str, status
                 )
                 raise PyroSyncError(f"AppEEARS task {task_id} ended with status {status!r}")
             self._checkpoints.save_appeears_task(
-                task_name, task_id, region_id, product, date_window_str, status or "processing"
+                task_name, task_id, shard_id, product, date_window_str, status or "processing"
             )
             await self._sleep_fn(delay)
             delay = min(self._max_poll_seconds, delay * 2.0)
@@ -165,17 +190,17 @@ class AppeearsExtractor(DataExtractorPort):
 
     async def extract_partition(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         window: DateWindow,
         tile: SpatialTile | None,
         product: str,
         tier: ProcessingTier,
         run_id: str,
     ) -> tuple[pl.LazyFrame, IngestionAudit]:
-        geo_polygon = _validated_epsg4326_polygon(region)
+        geo_polygon = _validated_epsg4326_polygon(shard)
         date_window_str = f"{window.start.isoformat()}..{window.end.isoformat()}"
-        partition_key = f"region_id={region.region_id}/year={window.start.year}"
-        task_name = f"{region.region_id}__{product}__{window.start:%Y%m%d}_{window.end:%Y%m%d}"
+        partition_key = f"shard_id={shard.shard_id}/year={window.start.year}"
+        task_name = f"{shard.shard_id}__{product}__{window.start:%Y%m%d}_{window.end:%Y%m%d}"
         resolved_layers = list(self._layers_by_product.get(product, (product.split(".", 1)[0],)))
 
         async def _submit_and_poll() -> str:
@@ -220,11 +245,11 @@ class AppeearsExtractor(DataExtractorPort):
                 task_id = str(submit_resp.json()["task_id"])
                 # Persist task_id immediately before polling so crashes never re-submit duplicates
                 self._checkpoints.save_appeears_task(
-                    task_name, task_id, region.region_id, product, date_window_str, "submitted"
+                    task_name, task_id, shard.shard_id, product, date_window_str, "submitted"
                 )
 
             await self._poll_until_done(
-                task_name, task_id, region.region_id, product, date_window_str
+                task_name, task_id, shard.shard_id, product, date_window_str
             )
             return task_id
 
@@ -285,7 +310,7 @@ class AppeearsExtractor(DataExtractorPort):
                     )
 
                 _, dl_sha = await self._with_auth_retry(_download_tif)
-                rel_key = f"appeears/{region.region_id}/{product}/{task_id}/{file_name}"
+                rel_key = f"appeears/{shard.shard_id}/{product}/{task_id}/{file_name}"
                 blob_uri, stored_sha = self._raw_blob_store.put_file(rel_key, local_tif)
                 last_audit = IngestionAudit(
                     ingestion_id=f"appeears-{task_id}-{file_id}-{run_id}",
@@ -302,7 +327,7 @@ class AppeearsExtractor(DataExtractorPort):
                     self._executor,
                     self._decoder.decode_file,
                     local_tif,
-                    region,
+                    shard,
                     product,
                     last_audit,
                 )

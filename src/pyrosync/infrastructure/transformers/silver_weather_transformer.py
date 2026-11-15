@@ -27,7 +27,7 @@ _POWER_VAR_PAIRS: tuple[tuple[str, str], ...] = (
     ("gwetroot_raw", "gwetroot_frac"),
 )
 _REQUIRED_BRONZE_POWER_COLS: tuple[str, ...] = (
-    "region_id",
+    "shard_id",
     "merra2_lat",
     "merra2_lon",
     "obs_date_yyyymmdd",
@@ -180,12 +180,12 @@ class SilverWeatherTransformer(SilverTransformerPort):
         silver_schema = arrow_schema_to_polars(SILVER_WEATHER_ARROW_SCHEMA)
         deduped_lf = (
             valid_lf.sort(
-                ["merra2_cell_key", "region_id", "obs_date", "processing_tier", "ingested_at_utc"],
+                ["merra2_cell_key", "shard_id", "obs_date", "processing_tier", "ingested_at_utc"],
                 descending=[False, False, False, False, True],
             )
             .filter(
                 pl.int_range(pl.len()).over(
-                    ["merra2_cell_key", "region_id", "obs_date", "processing_tier"]
+                    ["merra2_cell_key", "shard_id", "obs_date", "processing_tier"]
                 )
                 == 0
             )

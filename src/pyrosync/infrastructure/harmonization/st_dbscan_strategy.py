@@ -33,7 +33,7 @@ class STDBSCANEventStrategy(FireEventClusteringStrategyPort):
         self,
         detections_lf: pl.LazyFrame,
         halo_lf: pl.LazyFrame,
-        region_id: str,
+        shard_id: str,
         year: int,
         month: int,
         prior_committed_events_lf: pl.LazyFrame | None = None,
@@ -158,7 +158,7 @@ class STDBSCANEventStrategy(FireEventClusteringStrategyPort):
                 .when(pl.col("_inherited_key").is_not_null())
                 .then(pl.col("_inherited_key"))
                 .otherwise(
-                    pl.format("{}_{}_{}", pl.lit(region_id), pl.col("_min_d"), pl.col("_min_nk"))
+                    pl.format("{}_{}_{}", pl.lit(shard_id), pl.col("_min_d"), pl.col("_min_nk"))
                 )
                 .cast(pl.Utf8)
                 .alias("fire_event_key")
@@ -196,7 +196,7 @@ class UnclusteredEventStrategy(FireEventClusteringStrategyPort):
         self,
         detections_lf: pl.LazyFrame,
         halo_lf: pl.LazyFrame,
-        region_id: str,
+        shard_id: str,
         year: int,
         month: int,
         prior_committed_events_lf: pl.LazyFrame | None = None,

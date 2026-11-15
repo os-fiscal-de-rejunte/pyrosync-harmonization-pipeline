@@ -26,37 +26,37 @@ from pyrosync.domain.contracts.arrow_schemas import (
     BRONZE_POWER_ARROW_SCHEMA,
 )
 from pyrosync.domain.exceptions import ConfigurationError
-from pyrosync.domain.models.entities import RegionSpec, SensorSpec
+from pyrosync.domain.models.entities import SensorSpec, SpatialShardSpec
 from pyrosync.domain.models.enums import (
     ProcessingTier,
     SensorFamily,
     SourceAPI,
     WorkUnitStatus,
 )
-from pyrosync.domain.models.value_objects import IngestionAudit, PartitionScope
+from pyrosync.domain.models.value_objects import IngestionAudit, ShardScope
 from pyrosync.domain.ports.checkpoints import CheckpointStorePort
 from pyrosync.domain.ports.extractors import DataExtractorPort
 from pyrosync.domain.ports.repositories import PartitionedParquetRepositoryPort
 from pyrosync.domain.ports.telemetry import MetricsCollectorPort, TelemetryLoggerPort
 
 _BRONZE_DATASET_SPECS: dict[str, tuple[tuple[str, ...], pa.Schema]] = {
-    "bronze_firms_hotspots": (("region_id", "year", "month"), BRONZE_FIRMS_ARROW_SCHEMA),
-    "bronze_power_daily": (("region_id", "year", "month"), BRONZE_POWER_ARROW_SCHEMA),
-    "bronze_ornl_modis_subsets": (("region_id", "year", "month"), BRONZE_MASK_PIXELS_ARROW_SCHEMA),
-    "bronze_cmr_viirs_granules": (("region_id", "year", "month"), BRONZE_MASK_PIXELS_ARROW_SCHEMA),
-    "bronze_appeears_rasters": (("region_id", "year"), BRONZE_APPEEARS_ARROW_SCHEMA),
+    "bronze_firms_hotspots": (("shard_id", "year", "month"), BRONZE_FIRMS_ARROW_SCHEMA),
+    "bronze_power_daily": (("shard_id", "year", "month"), BRONZE_POWER_ARROW_SCHEMA),
+    "bronze_ornl_modis_subsets": (("shard_id", "year", "month"), BRONZE_MASK_PIXELS_ARROW_SCHEMA),
+    "bronze_cmr_viirs_granules": (("shard_id", "year", "month"), BRONZE_MASK_PIXELS_ARROW_SCHEMA),
+    "bronze_appeears_rasters": (("shard_id", "year"), BRONZE_APPEEARS_ARROW_SCHEMA),
 }
 
 
-def _scope_from_unit(unit: PartitionWorkUnit) -> PartitionScope:
+def _scope_from_unit(unit: PartitionWorkUnit) -> ShardScope:
     if len(unit.partition_tuple) >= 3:
-        return PartitionScope(
-            region_id=str(unit.partition_tuple[0]),
+        return ShardScope(
+            shard_id=str(unit.partition_tuple[0]),
             year=int(unit.partition_tuple[1]),
             month=int(unit.partition_tuple[2]),
         )
-    return PartitionScope(
-        region_id=str(unit.partition_tuple[0]),
+    return ShardScope(
+        shard_id=str(unit.partition_tuple[0]),
         year=int(unit.partition_tuple[1]),
         month=1,
     )
@@ -114,7 +114,7 @@ class BronzeIngestionUseCase:
         dispatcher: AsyncDispatcher,
         logger: TelemetryLoggerPort,
         metrics: MetricsCollectorPort,
-        regions: Sequence[RegionSpec],
+        shards: Sequence[SpatialShardSpec],
         sensors: Sequence[SensorSpec],
     ) -> None:
         self._extractors = dict(extractors)
@@ -125,17 +125,17 @@ class BronzeIngestionUseCase:
         self._dispatcher = dispatcher
         self._logger = logger
         self._metrics = metrics
-        self._regions_by_id = {r.region_id: r for r in regions}
+        self._shards_by_id = {s.shard_id: s for s in shards}
         self._sensors = list(sensors)
 
-    def _select_regions(self, region_ids: Sequence[str]) -> list[RegionSpec]:
-        if not region_ids:
-            return list(self._regions_by_id.values())
-        selected: list[RegionSpec] = []
-        for rid in region_ids:
-            if rid not in self._regions_by_id:
-                raise ConfigurationError(f"Unknown region_id requested: {rid!r}")
-            selected.append(self._regions_by_id[rid])
+    def _select_shards(self, shard_ids: Sequence[str]) -> list[SpatialShardSpec]:
+        if not shard_ids:
+            return list(self._shards_by_id.values())
+        selected: list[SpatialShardSpec] = []
+        for sid in shard_ids:
+            if sid not in self._shards_by_id:
+                raise ConfigurationError(f"Unknown shard_id requested: {sid!r}")
+            selected.append(self._shards_by_id[sid])
         return selected
 
     async def execute(
@@ -149,7 +149,7 @@ class BronzeIngestionUseCase:
         """Executes Bronze partition planning, async extraction, and atomic Parquet commits."""
         t0 = time.perf_counter()
         run_id = request.run_id or f"bronze-{uuid4().hex[:12]}"
-        regions = self._select_regions(request.region_ids)
+        shards = self._select_shards(request.shard_ids)
         enabled_apis = (
             tuple(api for api in request.source_apis if api in self._extractors)
             if request.source_apis
@@ -158,7 +158,7 @@ class BronzeIngestionUseCase:
 
         sp_cutoffs, max_sp_by_product = await self._watermarks.resolve_sp_cutoffs(self._sensors)
         plan = self._planner.build_plan(
-            regions=regions,
+            shards=shards,
             sensors=self._sensors,
             start_date=request.start_date,
             end_date=request.end_date,
@@ -202,9 +202,9 @@ class BronzeIngestionUseCase:
 
         async def _extract_unit(unit: PartitionWorkUnit) -> tuple[pl.LazyFrame, IngestionAudit]:
             extractor = self._extractors[unit.source_api]
-            region = self._regions_by_id[unit.region_id]
+            shard = self._shards_by_id[unit.shard_id]
             return await extractor.extract_partition(
-                region=region,
+                shard=shard,
                 window=unit.window,
                 tile=unit.tile,
                 product=unit.product,
@@ -286,7 +286,7 @@ class BronzeIngestionUseCase:
                 "bronze.rows_written",
                 value=float(rows_written),
                 dataset=dataset_name,
-                region_id=scope.region_id,
+                shard_id=scope.shard_id,
             )
             commits.append(
                 PartitionCommitResult(
@@ -381,7 +381,7 @@ class BronzeIngestionUseCase:
         self,
         *,
         dataset_name: str,
-        scope: PartitionScope,
+        scope: ShardScope,
         entries: Sequence[
             tuple[PartitionWorkUnit, tuple[pl.LazyFrame, IngestionAudit] | None, str | None]
         ],
@@ -463,10 +463,10 @@ class BronzeIngestionUseCase:
                 (sensor.firms_sp_source, sensor.firms_nrt_source)
             )
 
-        for region_id in {u.region_id for u in ran_units}:
-            reg_units = [u for u in committed_firms_units if u.region_id == region_id]
+        for shard_id in {u.shard_id for u in ran_units}:
+            shard_units = [u for u in committed_firms_units if u.shard_id == shard_id]
             for fam, fam_sources in sensors_by_family.items():
-                matching = [u for u in reg_units if u.product in fam_sources]
+                matching = [u for u in shard_units if u.product in fam_sources]
                 if not matching:
                     continue
                 sp_ends = [u.window.end for u in matching if u.tier == ProcessingTier.SP]
@@ -479,7 +479,7 @@ class BronzeIngestionUseCase:
                 )
                 self._watermarks.advance_watermark(
                     fam,
-                    region_id,
+                    shard_id,
                     sp_finalized=sp_fin,
                     nrt_end=max(nrt_ends) if nrt_ends else None,
                     availability_max_sp=max_avail,

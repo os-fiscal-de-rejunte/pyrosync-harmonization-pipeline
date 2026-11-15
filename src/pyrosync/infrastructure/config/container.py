@@ -22,7 +22,8 @@ from pyrosync.application.use_cases.gold_harmonization import GoldHarmonizationU
 from pyrosync.application.use_cases.silver_cleaning import SilverCleaningUseCase
 from pyrosync.application.use_cases.sp_backfill_reconciler import SpBackfillReconcilerUseCase
 from pyrosync.domain.exceptions import AuthenticationError, ConfigurationError
-from pyrosync.domain.models.entities import RegionSpec, SensorSpec
+from pyrosync.domain.models.entities import SensorSpec, SpatialShardSpec
+from pyrosync.domain.policies.global_sharding import shards_from_aoi_presets
 from pyrosync.domain.ports.extractors import DataExtractorPort
 from pyrosync.domain.ports.harmonization import FireEventClusteringStrategyPort
 from pyrosync.domain.ports.repositories import (
@@ -36,8 +37,8 @@ from pyrosync.infrastructure.config.settings import PyroSyncSettings
 from pyrosync.infrastructure.config.yaml_loader import (
     HarmonizationConfig,
     load_harmonization_config,
-    load_regions,
     load_sensors,
+    load_shards_manifest,
 )
 from pyrosync.infrastructure.decoders.geotiff_appeears_decoder import GeoTiffAppeearsDecoder
 from pyrosync.infrastructure.decoders.hdf5_viirs_decoder import Hdf5ViirsDecoder
@@ -193,7 +194,7 @@ class PyroSyncContainer:
 
     settings: PyroSyncSettings
     harmonization: HarmonizationConfig
-    regions: tuple[RegionSpec, ...]
+    shards: tuple[SpatialShardSpec, ...]
     sensors: tuple[SensorSpec, ...]
     has_firms_credentials: bool
     logger: StructlogTelemetryLogger
@@ -259,9 +260,16 @@ def build_container(
     logger = StructlogTelemetryLogger(component="pyrosync")
     metrics = InMemoryMetricsCollector()
 
-    regions = tuple(load_regions(loaded_settings.config_dir))
+    shards_manifest = load_shards_manifest(loaded_settings.config_dir)
+    shards = shards_from_aoi_presets(
+        list(shards_manifest.presets_to_domain().values()),
+        shard_resolution=shards_manifest.shard_resolution,
+    )
     sensors = tuple(load_sensors(loaded_settings.config_dir))
     harmonization = load_harmonization_config(loaded_settings.config_dir)
+    grid_res = shards_manifest.grid_resolution
+    det_h3_res = shards_manifest.detection_h3_resolution
+    sub_h3_res = shards_manifest.sub_h3_resolution
 
     selected_strategy = spatial_strategy or harmonization.spatial_strategy
     clustering_strategy = _build_clustering_strategy(selected_strategy, harmonization)
@@ -424,7 +432,7 @@ def build_container(
                     appeears_auth,
                     checkpoint_store,
                     raw_blob_store,
-                    GeoTiffAppeearsDecoder(),
+                    GeoTiffAppeearsDecoder(grid_resolution=grid_res),
                     executor=decoder_executor,
                     initial_poll_seconds=appeears_initial_poll_seconds,
                     max_poll_seconds=appeears_max_poll_seconds,
@@ -460,15 +468,17 @@ def build_container(
             dispatcher=dispatcher,
             logger=logger,
             metrics=metrics,
-            regions=regions,
+            shards=shards,
             sensors=sensors,
         )
 
-        primary_h3_res = regions[0].h3_resolution if regions else 7
-        sub_h3_res = regions[0].sub_h3_resolution if regions else 8
         silver_transformers: dict[str, SilverTransformerPort] = {
-            "firms": SilverFirmsTransformer(),
-            "masks": SilverMasksTransformer(h3_res=primary_h3_res),
+            "firms": SilverFirmsTransformer(
+                h3_res=det_h3_res,
+                sub_h3_res=sub_h3_res,
+                grid_resolution=grid_res,
+            ),
+            "masks": SilverMasksTransformer(h3_res=grid_res),
             "weather": SilverWeatherTransformer(),
             "land": SilverLandTransformer(),
         }
@@ -479,12 +489,13 @@ def build_container(
             transformers=silver_transformers,
             logger=logger,
             metrics=metrics,
-            regions=regions,
+            shards=shards,
         )
 
         gold_dimensions = GoldDimensionBuilderUseCase(
             silver_repo=silver_repo,
             gold_repo=gold_repo,
+            grid_resolution=grid_res,
         )
 
         gold_harmonization = GoldHarmonizationUseCase(
@@ -502,7 +513,7 @@ def build_container(
                 mdl_mw=harmonization.modis_equiv_mdl_mw,
             ),
             clustering_strategy=clustering_strategy,
-            h3_resolution=primary_h3_res,
+            h3_resolution=grid_res,
             sub_h3_resolution=sub_h3_res,
             halo_hours=harmonization.st_dbscan.halo_hours,
             clear_land_threshold=harmonization.clear_land_threshold,
@@ -516,7 +527,7 @@ def build_container(
             silver_cleaning=silver_cleaning,
             gold_dimensions=gold_dimensions,
             gold_harmonization=gold_harmonization,
-            regions=regions,
+            shards=shards,
             sensors=sensors,
             logger=logger,
             metrics=metrics,
@@ -528,7 +539,7 @@ def build_container(
             silver_cleaning=silver_cleaning,
             gold_harmonization=gold_harmonization,
             watermark_service=watermark_service,
-            regions=regions,
+            shards=shards,
             sensors=sensors,
             logger=logger,
             metrics=metrics,
@@ -537,7 +548,7 @@ def build_container(
         return PyroSyncContainer(
             settings=loaded_settings,
             harmonization=harmonization,
-            regions=regions,
+            shards=shards,
             sensors=sensors,
             has_firms_credentials=has_firms,
             logger=logger,

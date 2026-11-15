@@ -154,19 +154,6 @@ class IngestionAudit:
 
 
 @dataclass(frozen=True, slots=True)
-class PartitionScope:
-    """Canonical Gold/Silver Hive partition identifier."""
-
-    region_id: str
-    year: int
-    month: int
-
-    def __post_init__(self) -> None:
-        if not 1 <= self.month <= 12:
-            raise ValueError(f"Invalid month: {self.month}")
-
-
-@dataclass(frozen=True, slots=True)
 class ShardScope:
     """Planetary H3-shard Hive partition identifier."""
 

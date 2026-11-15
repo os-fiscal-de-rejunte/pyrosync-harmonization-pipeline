@@ -7,15 +7,13 @@ import re
 import numpy as np
 import polars as pl
 import pyarrow as pa
-import shapely
 from numpy.typing import NDArray
-from shapely.geometry import shape
 
 from pyrosync.domain.contracts.arrow_schemas import arrow_schema_to_polars
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import SpatialShardSpec
 from pyrosync.domain.models.value_objects import IngestionAudit
 
-_PARTITION_REGION_RE = re.compile(r"region_id=([^/]+)")
+_PARTITION_SHARD_RE = re.compile(r"shard_id=([^/]+)")
 
 _PRODUCT_TO_SENSOR: dict[str, str] = {
     "MOD14A1": "MODIS_TERRA",
@@ -60,9 +58,9 @@ def attach_audit_and_align(
     return enriched.select(list(polars_schema.names())).cast(polars_schema)
 
 
-def extract_region_id_from_partition_key(partition_key: str) -> str | None:
-    """Parses region_id from a canonical Hive partition_key if present."""
-    match = _PARTITION_REGION_RE.search(partition_key)
+def extract_shard_id_from_partition_key(partition_key: str) -> str | None:
+    """Parses shard_id from a canonical Hive partition_key if present."""
+    match = _PARTITION_SHARD_RE.search(partition_key)
     return match.group(1) if match is not None else None
 
 
@@ -72,29 +70,17 @@ def infer_sensor_code(product: str) -> str:
     return _PRODUCT_TO_SENSOR.get(base, base)
 
 
-def region_polygon_mask(
-    region: RegionSpec,
+def shard_polygon_mask(
+    shard: SpatialShardSpec,
     lons: NDArray[np.float64],
     lats: NDArray[np.float64],
 ) -> NDArray[np.bool_]:
-    """Computes boolean mask for WGS84 coordinates inside region bbox and optional GeoJSON."""
-    bbox = region.bbox
-    mask = (
-        np.isfinite(lons)
-        & np.isfinite(lats)
-        & (lons >= bbox.west)
-        & (lons <= bbox.east)
-        & (lats >= bbox.south)
-        & (lats <= bbox.north)
-    )
-    if region.geojson_polygon is None or not np.any(mask):
-        return mask
-
-    poly = shape(region.geojson_polygon)
-    idx = np.flatnonzero(mask)
-    flat_lons = lons.ravel()[idx]
-    flat_lats = lats.ravel()[idx]
-    inside = np.asarray(shapely.intersects_xy(poly, flat_lons, flat_lats), dtype=np.bool_)
-    refined = np.zeros(lons.size, dtype=np.bool_)
-    refined[idx[inside]] = True
-    return refined.reshape(lons.shape)
+    """Computes boolean mask for WGS84 coordinates inside shard geographic span."""
+    finite = np.isfinite(lons) & np.isfinite(lats)
+    bbox_mask = np.zeros(lons.shape, dtype=np.bool_)
+    for bbox in shard.span.split_antimeridian():
+        bbox_mask |= (
+            (lons >= bbox.west) & (lons <= bbox.east) & (lats >= bbox.south) & (lats <= bbox.north)
+        )
+    mask: NDArray[np.bool_] = finite & bbox_mask
+    return mask

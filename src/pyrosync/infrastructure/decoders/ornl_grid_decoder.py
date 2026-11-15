@@ -14,14 +14,14 @@ from numpy.typing import NDArray
 
 from pyrosync.domain.contracts.arrow_schemas import BRONZE_MASK_PIXELS_ARROW_SCHEMA
 from pyrosync.domain.exceptions import PyroSyncError
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import SpatialShardSpec
 from pyrosync.domain.models.value_objects import IngestionAudit
 from pyrosync.domain.ports.decoders import RasterSwathDecoderPort
 from pyrosync.infrastructure.decoders._common import (
     attach_audit_and_align,
     empty_bronze_lazyframe,
     infer_sensor_code,
-    region_polygon_mask,
+    shard_polygon_mask,
 )
 from pyrosync.infrastructure.decoders.sinusoidal_proj import sinusoidal_xy_to_latlon
 
@@ -55,16 +55,16 @@ class OrnlGridDecoder(RasterSwathDecoderPort):
     def decode_file(
         self,
         blob_path: Path,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         product: str,
         audit: IngestionAudit,
     ) -> pl.LazyFrame:
-        return self.decode_payload(blob_path.read_bytes(), region, product, audit)
+        return self.decode_payload(blob_path.read_bytes(), shard, product, audit)
 
     def decode_payload(
         self,
         payload: bytes | str | dict[str, Any],
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         product: str,
         audit: IngestionAudit,
     ) -> pl.LazyFrame:
@@ -84,7 +84,7 @@ class OrnlGridDecoder(RasterSwathDecoderPort):
         row_y = yll + (nrows - np.arange(nrows, dtype=np.float64) - 0.5) * cellsize
         x_2d, y_2d = np.meshgrid(col_x, row_y)
         lat_2d, lon_2d, globe_valid = sinusoidal_xy_to_latlon(x_2d, y_2d)
-        aoi_mask = (globe_valid & region_polygon_mask(region, lon_2d, lat_2d)).ravel()
+        aoi_mask = (globe_valid & shard_polygon_mask(shard, lon_2d, lat_2d)).ravel()
         if not np.any(aoi_mask):
             return empty_bronze_lazyframe(BRONZE_MASK_PIXELS_ARROW_SCHEMA)
 
@@ -139,7 +139,7 @@ class OrnlGridDecoder(RasterSwathDecoderPort):
             frames.append(
                 pl.DataFrame(
                     {
-                        "region_id": pl.Series([region.region_id] * n_valid, dtype=pl.Utf8),
+                        "shard_id": pl.Series([shard.shard_id] * n_valid, dtype=pl.Utf8),
                         "year": pl.Series([obs_date.year] * n_valid, dtype=pl.Int16),
                         "month": pl.Series([obs_date.month] * n_valid, dtype=pl.Int8),
                         "obs_date": pl.Series([obs_date] * n_valid, dtype=pl.Date),

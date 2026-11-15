@@ -17,9 +17,9 @@ from pyrosync.domain.contracts.arrow_schemas import (
     BRONZE_POWER_ARROW_SCHEMA,
     arrow_schema_to_polars,
 )
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SourceAPI
-from pyrosync.domain.models.value_objects import BoundingBox, IngestionAudit
+from pyrosync.domain.models.value_objects import GeoSpan, IngestionAudit
 from pyrosync.domain.policies.qa_bitmask import (
     vnp14a1_qa_has_adjacent_cloud_expr,
     vnp14img_qa_has_bowtie_expr,
@@ -40,7 +40,7 @@ FIXTURES_DIR = Path(__file__).resolve().parents[2] / "fixtures"
 def _make_audit(
     source_api: SourceAPI,
     product: str,
-    region_id: str,
+    shard_id: str,
     tier: ProcessingTier = ProcessingTier.SP,
 ) -> IngestionAudit:
     return IngestionAudit(
@@ -50,30 +50,32 @@ def _make_audit(
         source_endpoint="/test",
         source_product=product,
         processing_tier=tier,
-        partition_key=f"region_id={region_id}/year=2025/month=9",
+        partition_key=f"shard_id={shard_id}/year=2025/month=9",
         payload_checksum_sha256="a" * 64,
         raw_blob_uri="file:///tmp/raw_blob",
     )
 
 
 def test_sinusoidal_tile_resolver_curved_high_lat_and_roundtrip(
-    cerrado_region: RegionSpec,
-    california_region: RegionSpec,
+    cerrado_shard: SpatialShardSpec,
+    california_shard: SpatialShardSpec,
 ) -> None:
     resolver = SinusoidalTileResolver(step_deg=0.05)
-    assert resolver.resolve_sinusoidal_tiles(cerrado_region) == ("h13v09", "h13v10")
-    cal_tiles = resolver.resolve_sinusoidal_tiles(california_region)
+    assert resolver.resolve_sinusoidal_tiles(cerrado_shard) == ("h13v09", "h13v10")
+    cal_tiles = resolver.resolve_sinusoidal_tiles(california_shard)
     assert cal_tiles == ("h08v04", "h08v05", "h09v04")
 
     # High-latitude rectangular bbox curves outward on northern corners in Sinusoidal projection
-    boreal = RegionSpec(
-        region_id="boreal_test",
-        display_name="Boreal",
-        bbox=BoundingBox(west=-120.0, south=55.0, east=-100.0, north=62.0),
-        h3_resolution=7,
-        sub_h3_resolution=8,
-        timezone_iana="America/Edmonton",
-        fire_season_months=(6, 7, 8),
+    boreal = SpatialShardSpec(
+        shard_id="8112fffffffffff",
+        shard_resolution=1,
+        center_lat=58.5,
+        center_lon=-110.0,
+        span=GeoSpan(west=-120.0, south=55.0, east=-100.0, north=62.0),
+        neighbor_shard_ids=(),
+        intersecting_tile_ids=(),
+        is_land_bearing=True,
+        is_polar_ice=False,
     )
     boreal_tiles = resolver.resolve_sinusoidal_tiles(boreal)
     assert len(boreal_tiles) >= 4
@@ -91,7 +93,7 @@ def test_sinusoidal_tile_resolver_curved_high_lat_and_roundtrip(
 def test_power_json_decoder_nullifies_sentinels_and_drops_trailing_dates() -> None:
     payload = (FIXTURES_DIR / "power_regional.geojson").read_bytes()
     audit = _make_audit(
-        SourceAPI.POWER, "MERRA2_AG", "cerrado_matopiba", tier=ProcessingTier.REANALYSIS
+        SourceAPI.POWER, "MERRA2_AG", "81817ffffffffff", tier=ProcessingTier.REANALYSIS
     )
     lf = decode_power_regional_geojson(payload, audit)
     df = lf.sort("obs_date_yyyymmdd").collect()
@@ -105,13 +107,13 @@ def test_power_json_decoder_nullifies_sentinels_and_drops_trailing_dates() -> No
 
 
 def test_ornl_grid_decoder_projects_sinusoidal_array_to_wgs84(
-    cerrado_region: RegionSpec,
+    cerrado_shard: SpatialShardSpec,
 ) -> None:
     decoder = OrnlGridDecoder()
-    audit = _make_audit(SourceAPI.ORNL_MODIS, "MOD14A1", cerrado_region.region_id)
+    audit = _make_audit(SourceAPI.ORNL_MODIS, "MOD14A1", cerrado_shard.shard_id)
     lf = decoder.decode_payload(
         (FIXTURES_DIR / "ornl_subset.json").read_bytes(),
-        cerrado_region,
+        cerrado_shard,
         "MOD14A1",
         audit,
     )
@@ -127,14 +129,14 @@ def test_ornl_grid_decoder_projects_sinusoidal_array_to_wgs84(
 
 
 def test_hdf5_viirs_decoder_l3_and_l2_swath_pair(
-    cerrado_region: RegionSpec,
+    cerrado_shard: SpatialShardSpec,
     synthetic_vnp14a1_hdf5: Path,
     synthetic_vnp_swath_pair: tuple[Path, Path],
 ) -> None:
     decoder = Hdf5ViirsDecoder()
-    l3_audit = _make_audit(SourceAPI.CMR_LPDAAC, "VNP14A1.002", cerrado_region.region_id)
+    l3_audit = _make_audit(SourceAPI.CMR_LPDAAC, "VNP14A1.002", cerrado_shard.shard_id)
     l3_df = decoder.decode_file(
-        synthetic_vnp14a1_hdf5, cerrado_region, "VNP14A1.002", l3_audit
+        synthetic_vnp14a1_hdf5, cerrado_shard, "VNP14A1.002", l3_audit
     ).collect()
 
     assert l3_df.schema == arrow_schema_to_polars(BRONZE_MASK_PIXELS_ARROW_SCHEMA)
@@ -149,9 +151,9 @@ def test_hdf5_viirs_decoder_l3_and_l2_swath_pair(
     assert adj_clouds.height == 1
 
     fire_nc, geo_nc = synthetic_vnp_swath_pair
-    l2_audit = _make_audit(SourceAPI.CMR_LPDAAC, "VNP14IMG.002", cerrado_region.region_id)
+    l2_audit = _make_audit(SourceAPI.CMR_LPDAAC, "VNP14IMG.002", cerrado_shard.shard_id)
     l2_df = decoder.decode_swath_pair(
-        fire_nc, geo_nc, cerrado_region, "VNP14IMG.002", l2_audit
+        fire_nc, geo_nc, cerrado_shard, "VNP14IMG.002", l2_audit
     ).collect()
 
     assert l2_df.schema == arrow_schema_to_polars(BRONZE_MASK_PIXELS_ARROW_SCHEMA)
@@ -164,29 +166,30 @@ def test_hdf5_viirs_decoder_l3_and_l2_swath_pair(
 
 
 def test_geotiff_appeears_decoder_h3_zonal_and_horn_slope_aspect(
-    cerrado_region: RegionSpec,
+    cerrado_shard: SpatialShardSpec,
     synthetic_appeears_geotiffs: dict[str, Path],
 ) -> None:
     decoder = GeoTiffAppeearsDecoder()
 
     # 1. Categorical MCD12Q1 LC_Type1
     mcd_audit = _make_audit(
-        SourceAPI.APPEEARS, "MCD12Q1.061", cerrado_region.region_id, tier=ProcessingTier.STATIC
+        SourceAPI.APPEEARS, "MCD12Q1.061", cerrado_shard.shard_id, tier=ProcessingTier.STATIC
     )
     mcd_df = decoder.decode_file(
-        synthetic_appeears_geotiffs["mcd12q1"], cerrado_region, "MCD12Q1.061", mcd_audit
+        synthetic_appeears_geotiffs["mcd12q1"], cerrado_shard, "MCD12Q1.061", mcd_audit
     ).collect()
     assert mcd_df.schema == arrow_schema_to_polars(BRONZE_APPEEARS_ARROW_SCHEMA)
     assert mcd_df.height > 0
     assert mcd_df["obs_date"][0] == date(2025, 1, 1)
+    assert mcd_df["lc_source_year"][0] == 2025
     assert set(mcd_df["value_raw"].to_list()).issubset({9.0, 12.0})
-    assert all(h3.get_resolution(idx) == 7 for idx in mcd_df["h3_index_res7"].to_list())
+    assert all(h3.get_resolution(idx) == 6 for idx in mcd_df["h3_index"].to_list())
     assert mcd_df["slope_deg_raw"].null_count() == mcd_df.height
 
     # 2. Int16 MOD13Q1 NDVI scaled by 0.0001
-    ndvi_audit = _make_audit(SourceAPI.APPEEARS, "MOD13Q1.061", cerrado_region.region_id)
+    ndvi_audit = _make_audit(SourceAPI.APPEEARS, "MOD13Q1.061", cerrado_shard.shard_id)
     ndvi_df = decoder.decode_file(
-        synthetic_appeears_geotiffs["mod13q1"], cerrado_region, "MOD13Q1.061", ndvi_audit
+        synthetic_appeears_geotiffs["mod13q1"], cerrado_shard, "MOD13Q1.061", ndvi_audit
     ).collect()
     assert ndvi_df["layer_name"][0] == "NDVI"
     assert ndvi_df["obs_date"][0] == date(2025, 8, 29)
@@ -194,10 +197,10 @@ def test_geotiff_appeears_decoder_h3_zonal_and_horn_slope_aspect(
 
     # 3. Analytical 30-deg South-facing NASADEM Horn 3x3 slope & aspect
     dem_audit = _make_audit(
-        SourceAPI.APPEEARS, "NASADEM_HGT.001", cerrado_region.region_id, tier=ProcessingTier.STATIC
+        SourceAPI.APPEEARS, "NASADEM_HGT.001", cerrado_shard.shard_id, tier=ProcessingTier.STATIC
     )
     dem_df = decoder.decode_file(
-        synthetic_appeears_geotiffs["nasadem"], cerrado_region, "NASADEM_HGT.001", dem_audit
+        synthetic_appeears_geotiffs["nasadem"], cerrado_shard, "NASADEM_HGT.001", dem_audit
     ).collect()
     assert dem_df["layer_name"][0] == "NASADEM_HGT"
     slopes = dem_df["slope_deg_raw"].drop_nulls().to_list()
@@ -209,7 +212,7 @@ def test_geotiff_appeears_decoder_h3_zonal_and_horn_slope_aspect(
 
 def test_hdf5_viirs_decoder_netcdf4_masked_uint_and_float_swath(
     tmp_path: Path,
-    cerrado_region: RegionSpec,
+    cerrado_shard: SpatialShardSpec,
 ) -> None:
     fire_nc = tmp_path / "VNP14IMG.A2025246.1630.002.nc"
     geo_nc = tmp_path / "VNP03IMG.A2025246.1630.002.nc"
@@ -256,10 +259,10 @@ def test_hdf5_viirs_decoder_netcdf4_masked_uint_and_float_swath(
         )
         lon_var[:] = lons
 
-    audit = _make_audit(SourceAPI.CMR_LPDAAC, "VNP14IMG.002", cerrado_region.region_id)
+    audit = _make_audit(SourceAPI.CMR_LPDAAC, "VNP14IMG.002", cerrado_shard.shard_id)
     df = (
         Hdf5ViirsDecoder()
-        .decode_swath_pair(fire_nc, geo_nc, cerrado_region, "VNP14IMG.002", audit)
+        .decode_swath_pair(fire_nc, geo_nc, cerrado_shard, "VNP14IMG.002", audit)
         .collect()
     )
 

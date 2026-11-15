@@ -9,7 +9,7 @@ import pytest
 from pyrosync.application.coordination.watermark_service import WatermarkService
 from pyrosync.domain.models.entities import PartitionWatermark, SensorEpoch, SensorSpec
 from pyrosync.domain.models.enums import ProcessingTier, SensorFamily, SourceAPI, WorkUnitStatus
-from pyrosync.domain.models.value_objects import DateWindow, PartitionScope
+from pyrosync.domain.models.value_objects import DateWindow, ShardScope
 from pyrosync.domain.ports.checkpoints import CheckpointStorePort
 from pyrosync.domain.ports.extractors import DataAvailabilityPort
 
@@ -25,7 +25,7 @@ class _MemoryCheckpointStore(CheckpointStorePort):
         self,
         unit_key: str,
         source_api: SourceAPI,
-        region_id: str,
+        shard_id: str,
         partition_key: str,
         status: WorkUnitStatus,
         *,
@@ -37,25 +37,25 @@ class _MemoryCheckpointStore(CheckpointStorePort):
         return None
 
     def get_watermark(
-        self, sensor_family: SensorFamily, region_id: str
+        self, sensor_family: SensorFamily, shard_id: str
     ) -> PartitionWatermark | None:
-        return self.watermarks.get((sensor_family, region_id))
+        return self.watermarks.get((sensor_family, shard_id))
 
     def upsert_watermark(self, watermark: PartitionWatermark) -> None:
-        self.watermarks[(watermark.sensor_family, watermark.region_id)] = watermark
+        self.watermarks[(watermark.sensor_family, watermark.shard_id)] = watermark
 
     def record_partition_manifest(
         self,
         layer: str,
         dataset_name: str,
-        scope: PartitionScope,
+        scope: ShardScope,
         manifest_hash: str,
         row_count: int,
         is_sp_finalized: bool,
     ) -> None:
         return None
 
-    def is_partition_finalized(self, layer: str, dataset_name: str, scope: PartitionScope) -> bool:
+    def is_partition_finalized(self, layer: str, dataset_name: str, scope: ShardScope) -> bool:
         return False
 
     def get_appeears_task(self, task_name: str) -> tuple[str, str] | None:
@@ -65,7 +65,7 @@ class _MemoryCheckpointStore(CheckpointStorePort):
         self,
         task_name: str,
         task_id: str,
-        region_id: str,
+        shard_id: str,
         product_bundle: str,
         date_window: str,
         status: str,

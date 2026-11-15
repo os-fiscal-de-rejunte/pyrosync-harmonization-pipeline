@@ -9,7 +9,7 @@ import polars as pl
 SENTINEL_INT_KEY = -1
 SENTINEL_STR_KEY = "-1"
 SENTINEL_H3_SK = 0
-SENTINEL_REGION_ID = "__sentinel__"
+SENTINEL_SHARD_ID = "__sentinel__"
 SENTINEL_END_DATE = date(9999, 12, 31)
 
 GOLD_DIMENSION_PKS: dict[str, str] = {

@@ -11,12 +11,12 @@ from pyrosync.domain.exceptions import ConfigurationError
 from pyrosync.domain.models.enums import SensorFamily
 from pyrosync.infrastructure.config.settings import PyroSyncSettings
 from pyrosync.infrastructure.config.yaml_loader import (
-    RegionConfig,
-    RegionsManifest,
+    AoiPresetConfig,
     SensorsManifest,
+    ShardsManifest,
     load_harmonization_config,
-    load_regions,
     load_sensors,
+    load_shards_manifest,
     load_yaml_model,
 )
 from pyrosync.infrastructure.telemetry.structlog_logger import (
@@ -115,16 +115,19 @@ def test_yaml_loaders_validate_repo_configs_and_reject_invalid(
     repo_root: Path, tmp_path: Path
 ) -> None:
     cfg_dir = repo_root / "configs"
-    regions = load_regions(cfg_dir)
+    shards_manifest = load_shards_manifest(cfg_dir)
+    presets = shards_manifest.presets_to_domain()
     sensors = load_sensors(cfg_dir)
     harm = load_harmonization_config(cfg_dir)
 
-    assert [r.region_id for r in regions] == [
+    assert shards_manifest.shard_resolution == 1
+    assert shards_manifest.grid_resolution == 6
+    assert list(presets) == [
         "cerrado_matopiba",
         "pantanal_basin",
         "california_sierra",
     ]
-    assert regions[0].geojson_polygon is not None
+    assert presets["cerrado_matopiba"].geojson_polygon is not None
     assert {s.sensor_code for s in sensors} == {
         "MODIS_TERRA",
         "MODIS_AQUA",
@@ -136,42 +139,39 @@ def test_yaml_loaders_validate_repo_configs_and_reject_invalid(
     assert terra.sensor_family == SensorFamily.MODIS
     assert len(terra.epochs) == 2
     assert harm.spatial_strategy == "st_dbscan"
+    assert harm.grid_resolution == 6
     assert harm.frp_calibration["VIIRS"].alpha == pytest.approx(1.12)
 
     # Missing file raises ConfigurationError
     with pytest.raises(ConfigurationError, match="Failed to load configuration"):
-        load_regions(tmp_path / "missing_cfg")
+        load_shards_manifest(tmp_path / "missing_cfg")
 
     # Malformed YAML raises ConfigurationError
     bad_yaml = tmp_path / "bad.yaml"
-    bad_yaml.write_text("regions: [unclosed", encoding="utf-8")
+    bad_yaml.write_text("aoi_presets: [unclosed", encoding="utf-8")
     with pytest.raises(ConfigurationError, match="Failed to load configuration"):
-        load_yaml_model(bad_yaml, RegionConfig)
+        load_yaml_model(bad_yaml, ShardsManifest)
 
-    # Unclosed GeoJSON ring or sub_h3 < h3 fails validation with ConfigurationError
-    bad_region = tmp_path / "bad_region.yaml"
-    bad_region.write_text(
+    # Invalid H3 resolution hierarchy fails validation with ConfigurationError
+    bad_manifest = tmp_path / "bad_shards.yaml"
+    bad_manifest.write_text(
         "\n".join(
             [
-                "region_id: test_aoi",
-                "display_name: Bad",
-                "bbox: {west: -10.0, south: -10.0, east: 10.0, north: 10.0}",
-                "h3_resolution: 8",
-                "sub_h3_resolution: 7",
-                "timezone_iana: UTC",
-                "fire_season_months: [8, 9]",
+                "shard_resolution: 1",
+                "grid_resolution: 8",
+                "detection_h3_resolution: 7",
+                "sub_h3_resolution: 8",
             ]
         ),
         encoding="utf-8",
     )
-    with pytest.raises(ConfigurationError, match="sub_h3_resolution"):
-        load_yaml_model(bad_region, RegionConfig)
+    with pytest.raises(ConfigurationError, match="Resolutions must satisfy"):
+        load_yaml_model(bad_manifest, ShardsManifest)
 
     open_ring = tmp_path / "open_ring.yaml"
     open_ring.write_text(
         "\n".join(
             [
-                "region_id: test_aoi",
                 "display_name: Open Ring",
                 "bbox: {west: -10.0, south: -10.0, east: 10.0, north: 10.0}",
                 "geojson_polygon:",
@@ -188,37 +188,36 @@ def test_yaml_loaders_validate_repo_configs_and_reject_invalid(
         encoding="utf-8",
     )
     with pytest.raises(ConfigurationError, match="closed"):
-        load_yaml_model(open_ring, RegionConfig)
+        load_yaml_model(open_ring, AoiPresetConfig)
 
     # Empty or null YAML payloads must raise ConfigurationError
     for label, content in (("empty.yaml", ""), ("null.yaml", "null\n")):
         invalid_doc = tmp_path / label
         invalid_doc.write_text(content, encoding="utf-8")
         with pytest.raises(ConfigurationError, match="Failed to load configuration"):
-            load_yaml_model(invalid_doc, RegionsManifest)
+            load_yaml_model(invalid_doc, ShardsManifest)
 
-    # Duplicate region_id and reserved "__sentinel__" must be rejected
-    dup_regions = tmp_path / "dup_regions.yaml"
-    region_block = "\n".join(
+    # Invalid preset_id format and reserved "__sentinel__" must be rejected
+    preset_block = "\n".join(
         [
-            "  - region_id: cerrado_matopiba",
             "    display_name: Cerrado",
             "    bbox: {west: -50.0, south: -18.0, east: -42.0, north: -4.0}",
             "    timezone_iana: America/Sao_Paulo",
             "    fire_season_months: [8, 9, 10]",
         ]
     )
-    dup_regions.write_text(f"regions:\n{region_block}\n{region_block}\n", encoding="utf-8")
-    with pytest.raises(ConfigurationError, match="Duplicate region_id"):
-        load_yaml_model(dup_regions, RegionsManifest)
+    bad_preset = tmp_path / "bad_preset.yaml"
+    bad_preset.write_text(f"aoi_presets:\n  bad-preset!:\n{preset_block}\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="Invalid aoi_preset key"):
+        load_yaml_model(bad_preset, ShardsManifest)
 
-    sentinel_regions = tmp_path / "sentinel_regions.yaml"
-    sentinel_regions.write_text(
-        "regions:\n" + region_block.replace("cerrado_matopiba", "__sentinel__") + "\n",
+    sentinel_shards = tmp_path / "sentinel_shards.yaml"
+    sentinel_shards.write_text(
+        f"aoi_presets:\n  __sentinel__:\n{preset_block}\n",
         encoding="utf-8",
     )
     with pytest.raises(ConfigurationError, match="__sentinel__"):
-        load_yaml_model(sentinel_regions, RegionsManifest)
+        load_yaml_model(sentinel_shards, ShardsManifest)
 
     # Duplicate sensor_code must be rejected
     sensor_block = "\n".join(

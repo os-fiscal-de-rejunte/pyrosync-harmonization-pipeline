@@ -48,13 +48,13 @@ from pyrosync.domain.contracts.gold_contracts import (
     find_orphaned_foreign_keys,
 )
 from pyrosync.domain.exceptions import ConfigurationError
-from pyrosync.domain.models.entities import RegionSpec, SensorEpoch, SensorSpec
+from pyrosync.domain.models.entities import SensorEpoch, SensorSpec, SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SensorFamily, SourceAPI
 from pyrosync.domain.models.value_objects import (
-    BoundingBox,
     DateWindow,
+    GeoSpan,
     IngestionAudit,
-    PartitionScope,
+    ShardScope,
     SpatialTile,
 )
 from pyrosync.domain.ports.decoders import SpatialTileResolverPort
@@ -82,15 +82,17 @@ from pyrosync.infrastructure.transformers.silver_masks_transformer import Silver
 from pyrosync.infrastructure.transformers.silver_weather_transformer import SilverWeatherTransformer
 
 
-def _region_fixture() -> RegionSpec:
-    return RegionSpec(
-        region_id="test_cerrado",
-        display_name="Test Cerrado Compact",
-        bbox=BoundingBox(west=-45.35, south=-10.35, east=-45.15, north=-10.15),
-        h3_resolution=7,
-        sub_h3_resolution=8,
-        timezone_iana="America/Sao_Paulo",
-        fire_season_months=(8, 9),
+def _shard_fixture() -> SpatialShardSpec:
+    return SpatialShardSpec(
+        shard_id="test_cerrado",
+        shard_resolution=1,
+        center_lat=-10.25,
+        center_lon=-45.25,
+        span=GeoSpan(west=-45.35, south=-10.35, east=-45.15, north=-10.15),
+        neighbor_shard_ids=(),
+        intersecting_tile_ids=("h13v10",),
+        is_land_bearing=True,
+        is_polar_ice=False,
     )
 
 
@@ -131,7 +133,7 @@ def _sensors_fixture() -> list[SensorSpec]:
 
 
 class _StubTileResolver(SpatialTileResolverPort):
-    def resolve_sinusoidal_tiles(self, region: RegionSpec) -> tuple[str, ...]:
+    def resolve_sinusoidal_tiles(self, shard: SpatialShardSpec) -> tuple[str, ...]:
         return ("h13v10",)
 
 
@@ -170,18 +172,16 @@ class _StubExtractor(DataExtractorPort):
 
     async def extract_partition(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         window: DateWindow,
         tile: SpatialTile | None,
         product: str,
         tier: ProcessingTier,
         run_id: str,
     ) -> tuple[pl.LazyFrame, IngestionAudit]:
-        self.calls.append((region.region_id, window.start, window.end, product, tier))
-        c_lat, c_lon = region.bbox.center
-        part_key = (
-            f"region_id={region.region_id}/year={window.start.year}/month={window.start.month}"
-        )
+        self.calls.append((shard.shard_id, window.start, window.end, product, tier))
+        c_lat, c_lon = shard.primary_bbox.center
+        part_key = f"shard_id={shard.shard_id}/year={window.start.year}/month={window.start.month}"
         now = datetime(2025, 9, 10, 12, 0, tzinfo=UTC)
 
         if self._api == SourceAPI.FIRMS:
@@ -193,7 +193,7 @@ class _StubExtractor(DataExtractorPort):
                 inst = "MODIS" if "MODIS" in product else "VIIRS"
                 rows = [
                     {
-                        "region_id": region.region_id,
+                        "shard_id": shard.shard_id,
                         "year": window.start.year,
                         "month": window.start.month,
                         "latitude": c_lat,
@@ -231,7 +231,7 @@ class _StubExtractor(DataExtractorPort):
             schema = arrow_schema_to_polars(BRONZE_POWER_ARROW_SCHEMA)
             rows = [
                 {
-                    "region_id": region.region_id,
+                    "shard_id": shard.shard_id,
                     "year": window.start.year,
                     "month": window.start.month,
                     "merra2_lat": -10.5,
@@ -266,7 +266,7 @@ class _StubExtractor(DataExtractorPort):
             qa = 0b10 if self._api == SourceAPI.CMR_LPDAAC else 0b01
             rows = [
                 {
-                    "region_id": region.region_id,
+                    "shard_id": shard.shard_id,
                     "year": window.start.year,
                     "month": window.start.month,
                     "obs_date": window.start,
@@ -294,9 +294,9 @@ class _StubExtractor(DataExtractorPort):
 
         # APPEEARS
         schema = arrow_schema_to_polars(BRONZE_APPEEARS_ARROW_SCHEMA)
-        cell_str = h3.latlng_to_cell(c_lat, c_lon, 7)
+        cell_str = h3.latlng_to_cell(c_lat, c_lon, 6)
         cell_sk = int(h3.str_to_int(cell_str))
-        app_part_key = f"region_id={region.region_id}/year={window.start.year}"
+        app_part_key = f"shard_id={shard.shard_id}/year={window.start.year}"
         layer = (
             "NASADEM_HGT"
             if "NASADEM" in product
@@ -305,10 +305,11 @@ class _StubExtractor(DataExtractorPort):
         val = 450.0 if "NASADEM" in product else (9.0 if "MCD12Q1" in product else 0.42)
         rows = [
             {
-                "region_id": region.region_id,
+                "shard_id": shard.shard_id,
                 "year": window.start.year,
+                "lc_source_year": window.start.year,
                 "h3_cell_sk": cell_sk,
-                "h3_index_res7": cell_str,
+                "h3_index": cell_str,
                 "obs_date": window.start,
                 "product_id": product,
                 "layer_name": layer,
@@ -354,7 +355,7 @@ def test_application_layer_has_zero_infrastructure_or_pandas_imports(repo_root: 
 async def test_bronze_ingestion_skips_finalized_sp_and_supports_force_reingest(
     lakehouse_dirs: dict[str, Path],
 ) -> None:
-    region = _region_fixture()
+    shard = _shard_fixture()
     sensors = _sensors_fixture()
     bronze_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["bronze"])
     checkpoints = SqliteCheckpointStore(lakehouse_dirs["checkpoints"] / "state.db")
@@ -380,14 +381,14 @@ async def test_bronze_ingestion_skips_finalized_sp_and_supports_force_reingest(
             dispatcher=dispatcher,
             logger=logger,
             metrics=metrics,
-            regions=[region],
+            shards=[shard],
             sensors=sensors,
         )
 
         req = IngestRequest(
             start_date=date(2025, 9, 1),
             end_date=date(2025, 9, 10),
-            region_ids=(region.region_id,),
+            shard_ids=(shard.shard_id,),
             source_apis=(SourceAPI.FIRMS,),
             include_static=False,
             run_id="run-1",
@@ -397,9 +398,9 @@ async def test_bronze_ingestion_skips_finalized_sp_and_supports_force_reingest(
         assert summary1.total_rows_written == 4
         # Partial-month window with cutoff Sep 23 (< Sep 30) must NOT mark month manifest finalized
         assert not checkpoints.is_partition_finalized(
-            "bronze", "bronze_firms_hotspots", PartitionScope(region.region_id, 2025, 9)
+            "bronze", "bronze_firms_hotspots", ShardScope(shard.shard_id, 2025, 9)
         )
-        wm = checkpoints.get_watermark(SensorFamily.MODIS, region.region_id)
+        wm = checkpoints.get_watermark(SensorFamily.MODIS, shard.shard_id)
         assert wm is not None and wm.sp_finalized_watermark == date(2025, 9, 10)
 
         # Second identical run over completed immutable SP units still skips extractor calls
@@ -414,7 +415,7 @@ async def test_bronze_ingestion_skips_finalized_sp_and_supports_force_reingest(
         req_full = IngestRequest(
             start_date=date(2025, 9, 1),
             end_date=date(2025, 9, 30),
-            region_ids=(region.region_id,),
+            shard_ids=(shard.shard_id,),
             source_apis=(SourceAPI.FIRMS,),
             include_static=False,
             run_id="run-2b",
@@ -422,7 +423,7 @@ async def test_bronze_ingestion_skips_finalized_sp_and_supports_force_reingest(
         summary_full = await bronze_uc.execute(req_full, today=date(2025, 10, 6))
         assert summary_full.units_succeeded == 12
         assert checkpoints.is_partition_finalized(
-            "bronze", "bronze_firms_hotspots", PartitionScope(region.region_id, 2025, 9)
+            "bronze", "bronze_firms_hotspots", ShardScope(shard.shard_id, 2025, 9)
         )
 
         # Repeated full-month run skips at finalized partition-manifest level
@@ -436,7 +437,7 @@ async def test_bronze_ingestion_skips_finalized_sp_and_supports_force_reingest(
             IngestRequest(
                 start_date=date(2025, 9, 1),
                 end_date=date(2025, 9, 10),
-                region_ids=(region.region_id,),
+                shard_ids=(shard.shard_id,),
                 source_apis=(SourceAPI.FIRMS,),
                 include_static=False,
                 force_reingest_sp=True,
@@ -462,7 +463,7 @@ async def test_bronze_ingestion_skips_finalized_sp_and_supports_force_reingest(
                 IngestRequest(
                     start_date=date(2025, 9, 1),
                     end_date=date(2025, 9, 5),
-                    region_ids=("missing_region",),
+                    shard_ids=("missing_shard",),
                 )
             )
 
@@ -470,9 +471,9 @@ async def test_bronze_ingestion_skips_finalized_sp_and_supports_force_reingest(
 def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasadem(
     lakehouse_dirs: dict[str, Path],
 ) -> None:
-    region = _region_fixture()
-    c_lat, c_lon = region.bbox.center
-    cell_str = h3.latlng_to_cell(c_lat, c_lon, 7)
+    shard = _shard_fixture()
+    c_lat, c_lon = shard.primary_bbox.center
+    cell_str = h3.latlng_to_cell(c_lat, c_lon, 6)
     cell_sk = int(h3.str_to_int(cell_str))
     now = datetime(2025, 9, 10, 12, 0, tzinfo=UTC)
 
@@ -483,7 +484,7 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
     # Seed Bronze FIRMS (1 valid + 1 invalid latitude=95.0)
     firms_rows = [
         {
-            "region_id": region.region_id,
+            "shard_id": shard.shard_id,
             "year": 2025,
             "month": 9,
             "latitude": c_lat,
@@ -507,12 +508,12 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
             "source_endpoint": "stub://firms",
             "source_product": "MODIS_SP",
             "processing_tier": "SP",
-            "partition_key": f"region_id={region.region_id}/year=2025/month=9",
+            "partition_key": f"shard_id={shard.shard_id}/year=2025/month=9",
             "payload_checksum_sha256": "c1",
             "raw_blob_uri": None,
         },
         {
-            "region_id": region.region_id,
+            "shard_id": shard.shard_id,
             "year": 2025,
             "month": 9,
             "latitude": 95.0,
@@ -536,7 +537,7 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
             "source_endpoint": "stub://firms",
             "source_product": "MODIS_SP",
             "processing_tier": "SP",
-            "partition_key": f"region_id={region.region_id}/year=2025/month=9",
+            "partition_key": f"shard_id={shard.shard_id}/year=2025/month=9",
             "payload_checksum_sha256": "c1",
             "raw_blob_uri": None,
         },
@@ -544,7 +545,7 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
     bronze_repo.write_partitioned_atomic(
         pl.DataFrame(firms_rows, schema=arrow_schema_to_polars(BRONZE_FIRMS_ARROW_SCHEMA)).lazy(),
         "bronze_firms_hotspots",
-        ["region_id", "year", "month"],
+        ["shard_id", "year", "month"],
         BRONZE_FIRMS_ARROW_SCHEMA,
         "seed",
     )
@@ -552,7 +553,7 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
     # Seed Bronze ORNL MODIS + CMR VIIRS masks
     mask_schema = arrow_schema_to_polars(BRONZE_MASK_PIXELS_ARROW_SCHEMA)
     base_mask = {
-        "region_id": region.region_id,
+        "shard_id": shard.shard_id,
         "year": 2025,
         "month": 9,
         "obs_date": date(2025, 9, 5),
@@ -564,7 +565,7 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
         "ingestion_id": "i2",
         "ingested_at_utc": now,
         "processing_tier": "SP",
-        "partition_key": f"region_id={region.region_id}/year=2025/month=9",
+        "partition_key": f"shard_id={shard.shard_id}/year=2025/month=9",
         "payload_checksum_sha256": "c2",
         "raw_blob_uri": None,
     }
@@ -582,7 +583,7 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
             schema=mask_schema,
         ).lazy(),
         "bronze_ornl_modis_subsets",
-        ["region_id", "year", "month"],
+        ["shard_id", "year", "month"],
         BRONZE_MASK_PIXELS_ARROW_SCHEMA,
         "seed",
     )
@@ -600,7 +601,7 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
             schema=mask_schema,
         ).lazy(),
         "bronze_cmr_viirs_granules",
-        ["region_id", "year", "month"],
+        ["shard_id", "year", "month"],
         BRONZE_MASK_PIXELS_ARROW_SCHEMA,
         "seed",
     )
@@ -608,7 +609,7 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
     # Seed Bronze POWER
     pwr_rows = [
         {
-            "region_id": region.region_id,
+            "shard_id": shard.shard_id,
             "year": 2025,
             "month": 9,
             "merra2_lat": -10.5,
@@ -627,7 +628,7 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
             "source_endpoint": "stub://power",
             "source_product": "POWER_MERRA2",
             "processing_tier": "REANALYSIS",
-            "partition_key": f"region_id={region.region_id}/year=2025/month=9",
+            "partition_key": f"shard_id={shard.shard_id}/year=2025/month=9",
             "payload_checksum_sha256": "c3",
             "raw_blob_uri": None,
         }
@@ -635,7 +636,7 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
     bronze_repo.write_partitioned_atomic(
         pl.DataFrame(pwr_rows, schema=arrow_schema_to_polars(BRONZE_POWER_ARROW_SCHEMA)).lazy(),
         "bronze_power_daily",
-        ["region_id", "year", "month"],
+        ["shard_id", "year", "month"],
         BRONZE_POWER_ARROW_SCHEMA,
         "seed",
     )
@@ -644,10 +645,11 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
     app_schema = arrow_schema_to_polars(BRONZE_APPEEARS_ARROW_SCHEMA)
     app_rows = [
         {
-            "region_id": region.region_id,
+            "shard_id": shard.shard_id,
             "year": 2000,
+            "lc_source_year": 2000,
             "h3_cell_sk": cell_sk,
-            "h3_index_res7": cell_str,
+            "h3_index": cell_str,
             "obs_date": date(2000, 2, 11),
             "product_id": "NASADEM_HGT.001",
             "layer_name": "NASADEM_HGT",
@@ -660,15 +662,16 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
             "source_endpoint": "stub://appeears",
             "source_product": "NASADEM_HGT.001",
             "processing_tier": "STATIC",
-            "partition_key": f"region_id={region.region_id}/year=2000",
+            "partition_key": f"shard_id={shard.shard_id}/year=2000",
             "payload_checksum_sha256": "c4",
             "raw_blob_uri": None,
         },
         {
-            "region_id": region.region_id,
+            "shard_id": shard.shard_id,
             "year": 2025,
+            "lc_source_year": 2025,
             "h3_cell_sk": cell_sk,
-            "h3_index_res7": cell_str,
+            "h3_index": cell_str,
             "obs_date": date(2025, 1, 1),
             "product_id": "MCD12Q1.061",
             "layer_name": "LC_Type1",
@@ -681,7 +684,7 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
             "source_endpoint": "stub://appeears",
             "source_product": "MCD12Q1.061",
             "processing_tier": "STATIC",
-            "partition_key": f"region_id={region.region_id}/year=2025",
+            "partition_key": f"shard_id={shard.shard_id}/year=2025",
             "payload_checksum_sha256": "c4",
             "raw_blob_uri": None,
         },
@@ -689,7 +692,7 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
     bronze_repo.write_partitioned_atomic(
         pl.DataFrame(app_rows, schema=app_schema).lazy(),
         "bronze_appeears_rasters",
-        ["region_id", "year"],
+        ["shard_id", "year"],
         BRONZE_APPEEARS_ARROW_SCHEMA,
         "seed",
     )
@@ -706,14 +709,14 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
         },
         logger=StructlogTelemetryLogger(),
         metrics=InMemoryMetricsCollector(),
-        regions=[region],
+        shards=[shard],
     )
 
     summary = silver_uc.execute(
         CleanRequest(
             start_date=date(2025, 9, 1),
             end_date=date(2025, 9, 10),
-            region_ids=(region.region_id,),
+            shard_ids=(shard.shard_id,),
             run_id="clean-1",
         )
     )
@@ -746,13 +749,13 @@ def test_silver_cleaning_quarantines_bad_rows_merges_masks_and_broadcasts_nasade
 def test_gold_dimension_builder_hash_parity_h3_dtype_and_full_year_veg(
     lakehouse_dirs: dict[str, Path],
 ) -> None:
-    region = _region_fixture()
+    shard = _shard_fixture()
     sensors = _sensors_fixture()
     silver_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["silver"])
     gold_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["gold"])
 
-    c_lat, c_lon = region.bbox.center
-    cell_str = h3.latlng_to_cell(c_lat, c_lon, 7)
+    c_lat, c_lon = shard.primary_bbox.center
+    cell_str = h3.latlng_to_cell(c_lat, c_lon, 6)
     cell_sk = int(h3.str_to_int(cell_str))
     now = datetime(2025, 9, 10, 12, 0, tzinfo=UTC)
 
@@ -760,7 +763,7 @@ def test_gold_dimension_builder_hash_parity_h3_dtype_and_full_year_veg(
     bronze_pwr = pl.DataFrame(
         [
             {
-                "region_id": region.region_id,
+                "shard_id": shard.shard_id,
                 "year": 2025,
                 "month": 9,
                 "merra2_lat": -10.5,
@@ -779,13 +782,13 @@ def test_gold_dimension_builder_hash_parity_h3_dtype_and_full_year_veg(
                 "source_endpoint": "stub://power",
                 "source_product": "POWER_MERRA2",
                 "processing_tier": "REANALYSIS",
-                "partition_key": f"region_id={region.region_id}/year=2025/month=9",
+                "partition_key": f"shard_id={shard.shard_id}/year=2025/month=9",
                 "payload_checksum_sha256": "pw1",
                 "raw_blob_uri": None,
             },
             {
                 # Outside initial bbox + 1-step border -> tests dynamic dim_merra2_grid upsert
-                "region_id": region.region_id,
+                "shard_id": shard.shard_id,
                 "year": 2025,
                 "month": 9,
                 "merra2_lat": -12.5,
@@ -804,7 +807,7 @@ def test_gold_dimension_builder_hash_parity_h3_dtype_and_full_year_veg(
                 "source_endpoint": "stub://power",
                 "source_product": "POWER_MERRA2",
                 "processing_tier": "REANALYSIS",
-                "partition_key": f"region_id={region.region_id}/year=2025/month=9",
+                "partition_key": f"shard_id={shard.shard_id}/year=2025/month=9",
                 "payload_checksum_sha256": "pw2",
                 "raw_blob_uri": None,
             },
@@ -815,7 +818,7 @@ def test_gold_dimension_builder_hash_parity_h3_dtype_and_full_year_veg(
     silver_repo.write_partitioned_atomic(
         valid_w,
         "silver_meteorology_daily",
-        ["region_id", "year", "month"],
+        ["shard_id", "year", "month"],
         SILVER_WEATHER_ARROW_SCHEMA,
         "r1",
     )
@@ -826,9 +829,10 @@ def test_gold_dimension_builder_hash_parity_h3_dtype_and_full_year_veg(
         [
             {
                 "h3_cell_sk": cell_sk,
-                "h3_index_res7": cell_str,
-                "region_id": region.region_id,
+                "h3_index": cell_str,
+                "shard_id": shard.shard_id,
                 "year": 2025,
+                "lc_source_year": 2024,
                 "valid_from_date": date(2025, 2, 1),
                 "valid_to_date": date(2025, 9, 1),
                 "lc_type1_igbp_code": 9,
@@ -845,9 +849,10 @@ def test_gold_dimension_builder_hash_parity_h3_dtype_and_full_year_veg(
             },
             {
                 "h3_cell_sk": cell_sk,
-                "h3_index_res7": cell_str,
-                "region_id": region.region_id,
+                "h3_index": cell_str,
+                "shard_id": shard.shard_id,
                 "year": 2025,
+                "lc_source_year": 2025,
                 "valid_from_date": date(2025, 9, 1),
                 "valid_to_date": date(9999, 12, 31),
                 "lc_type1_igbp_code": 9,
@@ -868,15 +873,15 @@ def test_gold_dimension_builder_hash_parity_h3_dtype_and_full_year_veg(
     silver_repo.write_partitioned_atomic(
         land_df.lazy(),
         "silver_land_context",
-        ["region_id", "year"],
+        ["shard_id", "year"],
         SILVER_LAND_ARROW_SCHEMA,
         "r1",
     )
 
     builder = GoldDimensionBuilderUseCase(silver_repo, gold_repo)
-    builder.seed_conformed_dimensions([region], sensors, 2025, 2025, "run-seed-1")
-    builder.seed_conformed_dimensions([region], sensors, 2025, 2025, "run-seed-2")
-    builder.build_partition_dimensions(region.region_id, 2025, 9, "run-part-1")
+    builder.seed_conformed_dimensions([shard], sensors, 2025, 2025, "run-seed-1")
+    builder.seed_conformed_dimensions([shard], sensors, 2025, 2025, "run-seed-2")
+    builder.build_partition_dimensions(shard.shard_id, 2025, 9, "run-part-1")
 
     h3_df = gold_repo.scan(
         "dim_h3_cell", expected_arrow_schema=GOLD_DIM_H3_CELL_ARROW_SCHEMA
@@ -908,15 +913,16 @@ def test_gold_dimension_builder_hash_parity_h3_dtype_and_full_year_veg(
         "dim_vegetation_land", expected_arrow_schema=GOLD_DIM_VEGETATION_LAND_ARROW_SCHEMA
     ).collect()
     assert veg_df.filter(pl.col("veg_land_key") == SENTINEL_INT_KEY).height == 1
-    reg_veg = veg_df.filter(pl.col("region_id") == region.region_id).sort("valid_from_date")
+    reg_veg = veg_df.filter(pl.col("shard_id") == shard.shard_id).sort("valid_from_date")
     assert reg_veg["valid_from_date"].to_list() == [date(2025, 2, 1), date(2025, 9, 1)]
+    assert reg_veg["lc_source_year"].to_list() == [2024, 2025]
 
 
 @pytest.mark.asyncio
 async def test_pipeline_runner_and_sp_backfill_reconciler_end_to_end(
     lakehouse_dirs: dict[str, Path],
 ) -> None:
-    region = _region_fixture()
+    shard = _shard_fixture()
     sensors = _sensors_fixture()
     bronze_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["bronze"])
     silver_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["silver"])
@@ -957,7 +963,7 @@ async def test_pipeline_runner_and_sp_backfill_reconciler_end_to_end(
             dispatcher=dispatcher,
             logger=logger,
             metrics=metrics,
-            regions=[region],
+            shards=[shard],
             sensors=sensors,
         )
         silver_uc = SilverCleaningUseCase(
@@ -972,7 +978,7 @@ async def test_pipeline_runner_and_sp_backfill_reconciler_end_to_end(
             },
             logger=logger,
             metrics=metrics,
-            regions=[region],
+            shards=[shard],
         )
         gold_dims = GoldDimensionBuilderUseCase(silver_repo, gold_repo)
         gold_harm = GoldHarmonizationUseCase(
@@ -989,7 +995,7 @@ async def test_pipeline_runner_and_sp_backfill_reconciler_end_to_end(
             silver_cleaning=silver_uc,
             gold_harmonization=gold_harm,
             watermark_service=watermarks,
-            regions=[region],
+            shards=[shard],
             sensors=sensors,
             logger=logger,
             metrics=metrics,
@@ -999,7 +1005,7 @@ async def test_pipeline_runner_and_sp_backfill_reconciler_end_to_end(
             RunPipelineRequest(
                 start_date=date(2025, 9, 1),
                 end_date=date(2025, 9, 5),
-                region_ids=(region.region_id,),
+                shard_ids=(shard.shard_id,),
                 run_id="e2e-run-1",
             ),
             today=date(2025, 9, 10),
@@ -1019,14 +1025,14 @@ async def test_pipeline_runner_and_sp_backfill_reconciler_end_to_end(
             silver_cleaning=silver_uc,
             gold_dimensions=gold_dims,
             gold_harmonization=gold_harm,
-            regions=[region],
+            shards=[shard],
             sensors=sensors,
             logger=logger,
             metrics=metrics,
         )
         rec1 = await reconciler.reconcile(
             ReconcileSPRequest(
-                region_ids=(region.region_id,),
+                shard_ids=(shard.shard_id,),
                 lookback_days=30,
                 as_of_date=date(2025, 9, 6),
                 run_id="reconcile-1",
@@ -1034,12 +1040,12 @@ async def test_pipeline_runner_and_sp_backfill_reconciler_end_to_end(
         )
         assert rec1.units_succeeded == 1
         assert rec1.total_rows_written > 0
-        wm_after = checkpoints.get_watermark(SensorFamily.VIIRS, region.region_id)
+        wm_after = checkpoints.get_watermark(SensorFamily.VIIRS, shard.shard_id)
         assert wm_after is not None and wm_after.sp_finalized_watermark == date(2025, 9, 6)
 
         # Unchanged availability skips reconciliation completely
         rec2 = await reconciler.reconcile(
-            ReconcileSPRequest(region_ids=(region.region_id,), run_id="reconcile-2")
+            ReconcileSPRequest(shard_ids=(shard.shard_id,), run_id="reconcile-2")
         )
         assert rec2.units_skipped == 1
         assert rec2.total_rows_written == 0
@@ -1052,7 +1058,7 @@ class _FailingFirmsExtractor(_StubExtractor):
 
     async def extract_partition(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         window: DateWindow,
         tile: SpatialTile | None,
         product: str,
@@ -1061,14 +1067,14 @@ class _FailingFirmsExtractor(_StubExtractor):
     ) -> tuple[pl.LazyFrame, IngestionAudit]:
         if window.start >= self._fail_from_date:
             raise RuntimeError(f"Simulated FIRMS failure on {window.start}")
-        return await super().extract_partition(region, window, tile, product, tier, run_id)
+        return await super().extract_partition(shard, window, tile, product, tier, run_id)
 
 
 @pytest.mark.asyncio
 async def test_bronze_partial_group_failure_aborts_partition_and_watermarks(
     lakehouse_dirs: dict[str, Path],
 ) -> None:
-    region = _region_fixture()
+    shard = _shard_fixture()
     sensors = _sensors_fixture()
     bronze_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["bronze"])
     checkpoints = SqliteCheckpointStore(lakehouse_dirs["checkpoints"] / "state.db")
@@ -1088,14 +1094,14 @@ async def test_bronze_partial_group_failure_aborts_partition_and_watermarks(
             dispatcher=dispatcher,
             logger=logger,
             metrics=metrics,
-            regions=[region],
+            shards=[shard],
             sensors=sensors,
         )
         summary = await bronze_uc.execute(
             IngestRequest(
                 start_date=date(2025, 9, 1),
                 end_date=date(2025, 9, 10),
-                region_ids=(region.region_id,),
+                shard_ids=(shard.shard_id,),
                 source_apis=(SourceAPI.FIRMS,),
                 include_static=False,
                 run_id="partial-fail",
@@ -1108,15 +1114,15 @@ async def test_bronze_partial_group_failure_aborts_partition_and_watermarks(
             "bronze_firms_hotspots", expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA
         ).collect()
         assert committed.height == 0
-        assert checkpoints.get_watermark(SensorFamily.MODIS, region.region_id) is None
-        assert checkpoints.get_watermark(SensorFamily.VIIRS, region.region_id) is None
+        assert checkpoints.get_watermark(SensorFamily.MODIS, shard.shard_id) is None
+        assert checkpoints.get_watermark(SensorFamily.VIIRS, shard.shard_id) is None
 
 
 @pytest.mark.asyncio
 async def test_bronze_unfinalized_mask_partition_reingests_until_sp_confirmed(
     lakehouse_dirs: dict[str, Path],
 ) -> None:
-    region = _region_fixture()
+    shard = _shard_fixture()
     sensors = _sensors_fixture()
     bronze_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["bronze"])
     checkpoints = SqliteCheckpointStore(lakehouse_dirs["checkpoints"] / "state.db")
@@ -1138,20 +1144,20 @@ async def test_bronze_unfinalized_mask_partition_reingests_until_sp_confirmed(
             dispatcher=dispatcher,
             logger=logger,
             metrics=metrics,
-            regions=[region],
+            shards=[shard],
             sensors=sensors,
         )
         req = IngestRequest(
             start_date=date(2025, 9, 1),
             end_date=date(2025, 9, 30),
-            region_ids=(region.region_id,),
+            shard_ids=(shard.shard_id,),
             source_apis=(SourceAPI.ORNL_MODIS, SourceAPI.CMR_LPDAAC),
             include_static=False,
         )
         s1 = await bronze_uc.execute(req, today=date(2025, 10, 6))
         assert s1.units_succeeded == 2
         assert not checkpoints.is_partition_finalized(
-            "bronze", "bronze_ornl_modis_subsets", PartitionScope(region.region_id, 2025, 9)
+            "bronze", "bronze_ornl_modis_subsets", ShardScope(shard.shard_id, 2025, 9)
         )
 
         # Unfinalized SP mask partition MUST re-ingest instead of skipping completed work units
@@ -1166,7 +1172,7 @@ async def test_bronze_unfinalized_mask_partition_reingests_until_sp_confirmed(
         s3 = await bronze_uc.execute(req, today=date(2025, 10, 6))
         assert s3.units_succeeded == 2
         assert checkpoints.is_partition_finalized(
-            "bronze", "bronze_ornl_modis_subsets", PartitionScope(region.region_id, 2025, 9)
+            "bronze", "bronze_ornl_modis_subsets", ShardScope(shard.shard_id, 2025, 9)
         )
         calls_3 = len(ornl_ext.calls)
         s4 = await bronze_uc.execute(req, today=date(2025, 10, 6))
@@ -1177,10 +1183,10 @@ async def test_bronze_unfinalized_mask_partition_reingests_until_sp_confirmed(
 def test_silver_multi_year_deduplicates_nasadem_quarantine(
     lakehouse_dirs: dict[str, Path],
 ) -> None:
-    region = _region_fixture()
-    c_lat, c_lon = region.bbox.center
-    cell_valid = h3.latlng_to_cell(c_lat, c_lon, 7)
-    cell_invalid = h3.latlng_to_cell(c_lat + 0.03, c_lon + 0.03, 7)
+    shard = _shard_fixture()
+    c_lat, c_lon = shard.primary_bbox.center
+    cell_valid = h3.latlng_to_cell(c_lat, c_lon, 6)
+    cell_invalid = h3.latlng_to_cell(c_lat + 0.03, c_lon + 0.03, 6)
     now = datetime(2025, 9, 10, 12, 0, tzinfo=UTC)
 
     bronze_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["bronze"])
@@ -1191,10 +1197,11 @@ def test_silver_multi_year_deduplicates_nasadem_quarantine(
         year: int, cell: str, prod: str, layer: str, val: float, obs_dt: date | None = None
     ) -> dict[str, object]:
         return {
-            "region_id": region.region_id,
+            "shard_id": shard.shard_id,
             "year": year,
+            "lc_source_year": year,
             "h3_cell_sk": int(h3.str_to_int(cell)),
-            "h3_index_res7": cell,
+            "h3_index": cell,
             "obs_date": obs_dt or (date(year, 2, 15) if year == 2000 else date(year, 1, 1)),
             "product_id": prod,
             "layer_name": layer,
@@ -1207,7 +1214,7 @@ def test_silver_multi_year_deduplicates_nasadem_quarantine(
             "source_endpoint": "stub://appeears",
             "source_product": prod,
             "processing_tier": "STATIC",
-            "partition_key": f"region_id={region.region_id}/year={year}",
+            "partition_key": f"shard_id={shard.shard_id}/year={year}",
             "payload_checksum_sha256": f"chk-{year}-{prod}",
             "raw_blob_uri": None,
         }
@@ -1228,7 +1235,7 @@ def test_silver_multi_year_deduplicates_nasadem_quarantine(
     bronze_repo.write_partitioned_atomic(
         pl.DataFrame(app_rows, schema=arrow_schema_to_polars(BRONZE_APPEEARS_ARROW_SCHEMA)).lazy(),
         "bronze_appeears_rasters",
-        ["region_id", "year"],
+        ["shard_id", "year"],
         BRONZE_APPEEARS_ARROW_SCHEMA,
         "seed-app",
     )
@@ -1245,13 +1252,13 @@ def test_silver_multi_year_deduplicates_nasadem_quarantine(
         },
         logger=StructlogTelemetryLogger(),
         metrics=InMemoryMetricsCollector(),
-        regions=[region],
+        shards=[shard],
     )
     summary = silver_uc.execute(
         CleanRequest(
             start_date=date(2024, 1, 1),
             end_date=date(2025, 12, 31),
-            region_ids=(region.region_id,),
+            shard_ids=(shard.shard_id,),
             datasets=("land",),
             run_id="clean-multi-yr",
         )
@@ -1295,7 +1302,7 @@ async def test_reconciler_failure_does_not_advance_sp_watermark_and_runner_handl
     with pytest.raises(ValueError):
         HarmonizeRequest(start_date=date(2025, 9, 10), end_date=date(2025, 9, 1))
 
-    region = _region_fixture()
+    shard = _shard_fixture()
     sensors = _sensors_fixture()
     bronze_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["bronze"])
     silver_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["silver"])
@@ -1327,7 +1334,7 @@ async def test_reconciler_failure_does_not_advance_sp_watermark_and_runner_handl
             dispatcher=dispatcher,
             logger=logger,
             metrics=metrics,
-            regions=[region],
+            shards=[shard],
             sensors=sensors,
         )
         silver_uc = SilverCleaningUseCase(
@@ -1342,7 +1349,7 @@ async def test_reconciler_failure_does_not_advance_sp_watermark_and_runner_handl
             },
             logger=logger,
             metrics=metrics,
-            regions=[region],
+            shards=[shard],
         )
         gold_dims = GoldDimensionBuilderUseCase(silver_repo, gold_repo)
         gold_harm = GoldHarmonizationUseCase(
@@ -1359,7 +1366,7 @@ async def test_reconciler_failure_does_not_advance_sp_watermark_and_runner_handl
             silver_cleaning=silver_uc,
             gold_harmonization=gold_harm,
             watermark_service=watermarks,
-            regions=[region],
+            shards=[shard],
             sensors=sensors,
             logger=logger,
             metrics=metrics,
@@ -1369,7 +1376,7 @@ async def test_reconciler_failure_does_not_advance_sp_watermark_and_runner_handl
             RunPipelineRequest(
                 start_date=date(2025, 9, 1),
                 end_date=date(2025, 9, 10),
-                region_ids=(region.region_id,),
+                shard_ids=(shard.shard_id,),
                 run_id="runner-partial",
             ),
             today=date(2025, 9, 12),
@@ -1382,18 +1389,18 @@ async def test_reconciler_failure_does_not_advance_sp_watermark_and_runner_handl
             RunPipelineRequest(
                 start_date=date(2025, 9, 1),
                 end_date=date(2025, 9, 5),
-                region_ids=(region.region_id,),
+                shard_ids=(shard.shard_id,),
                 run_id="runner-ok",
             ),
             today=date(2025, 9, 10),
         )
         assert ok_report.succeeded is True
-        wm_ok = checkpoints.get_watermark(SensorFamily.VIIRS, region.region_id)
+        wm_ok = checkpoints.get_watermark(SensorFamily.VIIRS, shard.shard_id)
         assert wm_ok is not None and wm_ok.sp_finalized_watermark == date(2025, 9, 2)
 
         # Cutoff before NRT detections excludes 2025-09-03..05 from Gold facts
         det_rows, _ = gold_harm.build_partition(
-            region.region_id,
+            shard.shard_id,
             2025,
             9,
             {"MODIS": date(2025, 9, 2), "VIIRS": date(2025, 9, 2)},
@@ -1427,7 +1434,7 @@ async def test_reconciler_failure_does_not_advance_sp_watermark_and_runner_handl
             },
             logger=logger,
             metrics=metrics,
-            regions=[region],
+            shards=[shard],
         )
         reconciler = SpBackfillReconcilerUseCase(
             watermark_service=watermarks,
@@ -1436,21 +1443,21 @@ async def test_reconciler_failure_does_not_advance_sp_watermark_and_runner_handl
             silver_cleaning=failing_silver,
             gold_dimensions=gold_dims,
             gold_harmonization=gold_harm,
-            regions=[region],
+            shards=[shard],
             sensors=sensors,
             logger=logger,
             metrics=metrics,
         )
         rec_fail = await reconciler.reconcile(
             ReconcileSPRequest(
-                region_ids=(region.region_id,),
+                shard_ids=(shard.shard_id,),
                 lookback_days=30,
                 as_of_date=date(2025, 9, 6),
                 run_id="rec-abort",
             )
         )
         assert rec_fail.units_failed == 1
-        wm_after_abort = checkpoints.get_watermark(SensorFamily.VIIRS, region.region_id)
+        wm_after_abort = checkpoints.get_watermark(SensorFamily.VIIRS, shard.shard_id)
         assert wm_after_abort is not None and wm_after_abort.sp_finalized_watermark == date(
             2025, 9, 2
         )

@@ -18,7 +18,7 @@ from pyrosync.domain.contracts.arrow_schemas import (
     arrow_schema_to_polars,
 )
 from pyrosync.domain.exceptions import ConfigurationError
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SourceAPI
 from pyrosync.domain.models.value_objects import BoundingBox, DateWindow
 from pyrosync.infrastructure.auth.appeears_auth import AppeearsAuthProvider
@@ -26,7 +26,10 @@ from pyrosync.infrastructure.auth.earthdata_auth import EarthdataRedirectAuth
 from pyrosync.infrastructure.decoders.geotiff_appeears_decoder import GeoTiffAppeearsDecoder
 from pyrosync.infrastructure.decoders.hdf5_viirs_decoder import Hdf5ViirsDecoder
 from pyrosync.infrastructure.decoders.ornl_grid_decoder import OrnlGridDecoder
-from pyrosync.infrastructure.extractors.appeears_extractor import AppeearsExtractor
+from pyrosync.infrastructure.extractors.appeears_extractor import (
+    AppeearsExtractor,
+    validate_geojson_polygon,
+)
 from pyrosync.infrastructure.extractors.cmr_lpdaac_extractor import CmrLpDaacExtractor
 from pyrosync.infrastructure.extractors.factory import ExtractorFactory
 from pyrosync.infrastructure.extractors.firms_extractor import FirmsExtractor
@@ -50,7 +53,7 @@ async def _instant_sleep(_: float) -> None:
 @respx.mock
 async def test_firms_extractor_availability_and_14_vs_15_col_normalization(
     lakehouse_dirs: dict[str, Path],
-    cerrado_region: RegionSpec,
+    cerrado_shard: SpatialShardSpec,
 ) -> None:
     blob_store = RawBlobStore(lakehouse_dirs["raw_blobs"])
     limiter = TokenBucketRateLimiter(
@@ -98,7 +101,7 @@ async def test_firms_extractor_availability_and_14_vs_15_col_normalization(
         assert avail["VIIRS_SNPP_SP"] == date(2025, 9, 10)
 
         nrt_lf, nrt_audit = await extractor.extract_partition(
-            cerrado_region,
+            cerrado_shard,
             DateWindow(date(2025, 9, 12), date(2025, 9, 14)),
             None,
             "VIIRS_SNPP_NRT",
@@ -114,7 +117,7 @@ async def test_firms_extractor_availability_and_14_vs_15_col_normalization(
         assert blob_store.verify_checksum(nrt_audit.raw_blob_uri, nrt_audit.payload_checksum_sha256)
 
         sp_lf, _ = await extractor.extract_partition(
-            cerrado_region,
+            cerrado_shard,
             DateWindow(date(2025, 9, 8), date(2025, 9, 9)),
             None,
             "MODIS_SP",
@@ -127,7 +130,7 @@ async def test_firms_extractor_availability_and_14_vs_15_col_normalization(
         assert sp_df["acq_time"][0] == "0430"
 
         empty_lf, _ = await extractor.extract_partition(
-            cerrado_region,
+            cerrado_shard,
             DateWindow(date(2025, 9, 1), date(2025, 9, 1)),
             None,
             "MODIS_SP",
@@ -138,7 +141,7 @@ async def test_firms_extractor_availability_and_14_vs_15_col_normalization(
 
         with pytest.raises(ConfigurationError, match="at most 5 days"):
             await extractor.extract_partition(
-                cerrado_region,
+                cerrado_shard,
                 DateWindow(date(2025, 9, 1), date(2025, 9, 6)),
                 None,
                 "MODIS_SP",
@@ -150,10 +153,10 @@ async def test_firms_extractor_availability_and_14_vs_15_col_normalization(
 @respx.mock
 async def test_power_extractor_tiling_clamping_point_fallback_and_lag(
     lakehouse_dirs: dict[str, Path],
-    cerrado_region: RegionSpec,
+    cerrado_shard: SpatialShardSpec,
 ) -> None:
     # Verify tiling guarantees 2.0 <= span <= 4.5 deg everywhere & supports /point fallback
-    tiles = plan_power_tiles(cerrado_region.region_id, cerrado_region.bbox)
+    tiles = plan_power_tiles(cerrado_shard.shard_id, cerrado_shard.primary_bbox)
     assert len(tiles) == 4
     for tile in tiles:
         assert 2.0 <= tile.bbox.width_deg <= 4.5
@@ -197,7 +200,7 @@ async def test_power_extractor_tiling_clamping_point_fallback_and_lag(
             today_fn=lambda: date(2025, 9, 10),
         )
         lf, _ = await extractor.extract_partition(
-            cerrado_region,
+            cerrado_shard,
             DateWindow(date(2025, 9, 1), date(2025, 9, 9)),
             tiles[0],
             "MERRA2_AG",
@@ -211,7 +214,7 @@ async def test_power_extractor_tiling_clamping_point_fallback_and_lag(
         assert limiter.current_refill_rate == pytest.approx(1.5)
 
         pt_lf, pt_audit = await extractor.extract_partition(
-            cerrado_region,
+            cerrado_shard,
             DateWindow(date(2025, 9, 1), date(2025, 9, 7)),
             point_tiles[0],
             "MERRA2_AG",
@@ -225,9 +228,9 @@ async def test_power_extractor_tiling_clamping_point_fallback_and_lag(
 @respx.mock
 async def test_ornl_modis_extractor_geodesic_tiling_and_10_date_batching(
     lakehouse_dirs: dict[str, Path],
-    cerrado_region: RegionSpec,
+    cerrado_shard: SpatialShardSpec,
 ) -> None:
-    tiles = plan_ornl_geodesic_tiles(cerrado_region.region_id, cerrado_region.bbox)
+    tiles = plan_ornl_geodesic_tiles(cerrado_shard.shard_id, cerrado_shard.primary_bbox)
     assert len(tiles) >= 16
 
     # Build 12 composite dates in window -> must trigger exactly 2 /subset batch calls (10 + 2)
@@ -261,7 +264,7 @@ async def test_ornl_modis_extractor_geodesic_tiling_and_10_date_batching(
             base_url="https://ornl.test/rst/api/v1",
         )
         lf, _ = await extractor.extract_partition(
-            cerrado_region,
+            cerrado_shard,
             DateWindow(date(2025, 8, 29), date(2025, 9, 25)),
             tiles[0],
             "MOD14A1",
@@ -282,7 +285,7 @@ async def test_ornl_modis_extractor_geodesic_tiling_and_10_date_batching(
 @respx.mock
 async def test_cmr_lpdaac_extractor_search_after_s3_redirect_and_swath_pairing(
     lakehouse_dirs: dict[str, Path],
-    cerrado_region: RegionSpec,
+    cerrado_shard: SpatialShardSpec,
     synthetic_vnp14a1_hdf5: Path,
     synthetic_vnp_swath_pair: tuple[Path, Path],
 ) -> None:
@@ -384,7 +387,7 @@ async def test_cmr_lpdaac_extractor_search_after_s3_redirect_and_swath_pairing(
             cmr_base_url="https://cmr.test",
         )
         l3_lf, l3_audit = await l3_extractor.extract_partition(
-            cerrado_region,
+            cerrado_shard,
             DateWindow(date(2025, 9, 2), date(2025, 9, 3)),
             None,
             "VNP14A1.002",
@@ -407,7 +410,7 @@ async def test_cmr_lpdaac_extractor_search_after_s3_redirect_and_swath_pairing(
             cmr_base_url="https://cmr.test",
         )
         l2_lf, _ = await l2_extractor.extract_partition(
-            cerrado_region,
+            cerrado_shard,
             DateWindow(date(2025, 9, 2), date(2025, 9, 2)),
             None,
             "VNP14IMG.002",
@@ -420,7 +423,7 @@ async def test_cmr_lpdaac_extractor_search_after_s3_redirect_and_swath_pairing(
 @respx.mock
 async def test_appeears_extractor_submit_persist_resume_and_factory(
     lakehouse_dirs: dict[str, Path],
-    cerrado_region: RegionSpec,
+    cerrado_shard: SpatialShardSpec,
     synthetic_appeears_geotiffs: dict[str, Path],
 ) -> None:
     checkpoints = SqliteCheckpointStore(lakehouse_dirs["checkpoints"] / "state.db")
@@ -482,32 +485,18 @@ async def test_appeears_extractor_submit_persist_resume_and_factory(
         )
 
         # Validate unclosed GeoJSON rejection before hitting HTTP
-        unclosed = RegionSpec(
-            region_id="bad_poly",
-            display_name="Bad",
-            bbox=cerrado_region.bbox,
-            h3_resolution=7,
-            sub_h3_resolution=8,
-            timezone_iana="UTC",
-            fire_season_months=(9,),
-            geojson_polygon={
-                "type": "Polygon",
-                "coordinates": [[[-48.0, -10.0], [-45.0, -10.0], [-45.0, -8.0], [-48.0, -8.0]]],
-            },
-        )
         with pytest.raises(ConfigurationError, match="closed"):
-            await extractor.extract_partition(
-                unclosed,
-                DateWindow(date(2025, 1, 1), date(2025, 12, 31)),
-                None,
-                "NASADEM_HGT.001",
-                ProcessingTier.STATIC,
-                "run-bad-poly",
+            validate_geojson_polygon(
+                "bad_poly",
+                {
+                    "type": "Polygon",
+                    "coordinates": [[[-48.0, -10.0], [-45.0, -10.0], [-45.0, -8.0], [-48.0, -8.0]]],
+                },
             )
 
         # First run: submits task, persists task_id in SQLite, polls, downloads & decodes
         lf, audit = await extractor.extract_partition(
-            cerrado_region,
+            cerrado_shard,
             DateWindow(date(2025, 1, 1), date(2025, 12, 31)),
             None,
             "NASADEM_HGT.001",
@@ -521,14 +510,14 @@ async def test_appeears_extractor_submit_persist_resume_and_factory(
         assert submitted_payloads[0]["params"]["dates"] == [  # type: ignore[index]
             {"startDate": "01-01-2025", "endDate": "12-31-2025"}
         ]
-        task_name = "cerrado_matopiba__NASADEM_HGT.001__20250101_20251231"
+        task_name = f"{cerrado_shard.shard_id}__NASADEM_HGT.001__20250101_20251231"
         assert checkpoints.get_appeears_task(task_name) == ("task-abc-123", "done")
         assert audit.raw_blob_uri is not None
         assert blob_store.verify_checksum(audit.raw_blob_uri, audit.payload_checksum_sha256)
 
         # Second run with same window skips POST /task cleanly via SQLite WAL checkpoint
         lf2, _ = await extractor.extract_partition(
-            cerrado_region,
+            cerrado_shard,
             DateWindow(date(2025, 1, 1), date(2025, 12, 31)),
             None,
             "NASADEM_HGT.001",
@@ -555,16 +544,16 @@ async def test_appeears_extractor_submit_persist_resume_and_factory(
 @respx.mock
 async def test_appeears_extractor_resubmits_terminal_tasks_and_retries_on_401(
     lakehouse_dirs: dict[str, Path],
-    cerrado_region: RegionSpec,
+    cerrado_shard: SpatialShardSpec,
     synthetic_appeears_geotiffs: dict[str, Path],
 ) -> None:
     checkpoints = SqliteCheckpointStore(lakehouse_dirs["checkpoints"] / "state_recovery.db")
     blob_store = RawBlobStore(lakehouse_dirs["raw_blobs"])
-    task_name = "cerrado_matopiba__NASADEM_HGT.001__20250101_20251231"
+    task_name = f"{cerrado_shard.shard_id}__NASADEM_HGT.001__20250101_20251231"
     checkpoints.save_appeears_task(
         task_name,
         "expired-task-001",
-        cerrado_region.region_id,
+        cerrado_shard.shard_id,
         "NASADEM_HGT.001",
         "2025-01-01..2025-12-31",
         "expired",
@@ -628,7 +617,7 @@ async def test_appeears_extractor_resubmits_terminal_tasks_and_retries_on_401(
             sleep_fn=_instant_sleep,
         )
         lf, _ = await extractor.extract_partition(
-            cerrado_region,
+            cerrado_shard,
             DateWindow(date(2025, 1, 1), date(2025, 12, 31)),
             None,
             "NASADEM_HGT.001",

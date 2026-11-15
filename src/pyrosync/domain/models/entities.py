@@ -1,4 +1,4 @@
-"""Domain entities for AOI regions, satellite sensors, granules, and watermarks."""
+"""Domain entities for planetary spatial shards, satellite sensors, granules, and watermarks."""
 
 from __future__ import annotations
 
@@ -47,20 +47,6 @@ class SensorSpec:
 
 
 @dataclass(frozen=True, slots=True)
-class RegionSpec:
-    """Configured Area of Interest (AOI) for harmonization."""
-
-    region_id: str
-    display_name: str
-    bbox: BoundingBox
-    h3_resolution: int
-    sub_h3_resolution: int
-    timezone_iana: str
-    fire_season_months: tuple[int, ...]
-    geojson_polygon: dict[str, Any] | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class AoiPresetSpec:
     """Virtual named AOI query preset mapped dynamically to covering shards."""
 
@@ -87,10 +73,10 @@ class GranuleRef:
 
 @dataclass(frozen=True, slots=True)
 class PartitionWatermark:
-    """Tracks SP finalization and NRT high-watermarks per (sensor_family, region_id)."""
+    """Tracks SP finalization and NRT high-watermarks per (sensor_family, shard_id)."""
 
     sensor_family: SensorFamily
-    region_id: str
+    shard_id: str
     sp_finalized_watermark: date | None
     nrt_watermark: date | None
     last_availability_max_sp: date | None
@@ -116,6 +102,11 @@ class SpatialShardSpec:
             raise ValueError("shard_id must be non-empty")
         if not 0 <= self.shard_resolution <= 15:
             raise ValueError(f"Invalid H3 shard_resolution: {self.shard_resolution}")
+
+    @property
+    def primary_bbox(self) -> BoundingBox:
+        """Returns the primary bounding box, handling antimeridian splits cleanly."""
+        return self.span.split_antimeridian()[0]
 
 
 @dataclass(frozen=True, slots=True)

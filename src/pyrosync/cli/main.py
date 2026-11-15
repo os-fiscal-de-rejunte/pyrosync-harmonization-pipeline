@@ -152,8 +152,8 @@ def ingest(
         str, typer.Option("--start-date", help="Inclusive start date YYYY-MM-DD.")
     ],
     end_date: Annotated[str, typer.Option("--end-date", help="Inclusive end date YYYY-MM-DD.")],
-    region: Annotated[
-        list[str] | None, typer.Option("--region", help="Target region_id filter.")
+    shard: Annotated[
+        list[str] | None, typer.Option("--shard", help="Target shard_id filter.")
     ] = None,
     source_api: Annotated[
         list[SourceAPI] | None, typer.Option("--source-api", help="NASA SourceAPI filter.")
@@ -184,7 +184,7 @@ def ingest(
             IngestRequest(
                 start_date=start,
                 end_date=end,
-                region_ids=tuple(region) if region else (),
+                shard_ids=tuple(shard) if shard else (),
                 source_apis=apis,
                 include_static=include_static,
                 force_reingest_sp=force_reingest_sp,
@@ -211,8 +211,8 @@ def clean(
         str, typer.Option("--start-date", help="Inclusive start date YYYY-MM-DD.")
     ],
     end_date: Annotated[str, typer.Option("--end-date", help="Inclusive end date YYYY-MM-DD.")],
-    region: Annotated[
-        list[str] | None, typer.Option("--region", help="Target region_id filter.")
+    shard: Annotated[
+        list[str] | None, typer.Option("--shard", help="Target shard_id filter.")
     ] = None,
     dataset: Annotated[
         list[str] | None,
@@ -233,7 +233,7 @@ def clean(
             CleanRequest(
                 start_date=start,
                 end_date=end,
-                region_ids=tuple(region) if region else (),
+                shard_ids=tuple(shard) if shard else (),
                 datasets=tuple(dataset) if dataset else (),
             )
         )
@@ -257,8 +257,8 @@ def harmonize(
         str, typer.Option("--start-date", help="Inclusive start date YYYY-MM-DD.")
     ],
     end_date: Annotated[str, typer.Option("--end-date", help="Inclusive end date YYYY-MM-DD.")],
-    region: Annotated[
-        list[str] | None, typer.Option("--region", help="Target region_id filter.")
+    shard: Annotated[
+        list[str] | None, typer.Option("--shard", help="Target shard_id filter.")
     ] = None,
     effective_cutoff_date: Annotated[
         str | None,
@@ -288,17 +288,17 @@ def harmonize(
     strategy = _validate_spatial_strategy(spatial_strategy)
 
     async def _action(container: PyroSyncContainer) -> int:
-        regions_by_id = {r.region_id: r for r in container.regions}
-        target_ids: Sequence[str] = tuple(region) if region else tuple(regions_by_id.keys())
-        target_regions = []
-        for rid in target_ids:
-            if rid not in regions_by_id:
-                raise ConfigurationError(f"Unknown region_id requested: {rid!r}")
-            target_regions.append(regions_by_id[rid])
+        shards_by_id = {s.shard_id: s for s in container.shards}
+        target_ids: Sequence[str] = tuple(shard) if shard else tuple(shards_by_id.keys())
+        target_shards = []
+        for sid in target_ids:
+            if sid not in shards_by_id:
+                raise ConfigurationError(f"Unknown shard_id requested: {sid!r}")
+            target_shards.append(shards_by_id[sid])
 
         run_id = f"gold-{uuid4().hex[:12]}"
         container.gold_dimensions.seed_conformed_dimensions(
-            regions=target_regions,
+            shards=target_shards,
             sensors=container.sensors,
             start_year=start.year,
             end_year=end.year,
@@ -309,26 +309,26 @@ def harmonize(
         total_rows = 0
         units = 0
         month_scopes = iter_month_windows(start, end)
-        for rid in target_ids:
+        for sid in target_ids:
             sp_cutoffs: dict[str, date] = {}
             for family in SensorFamily:
-                wm = container.checkpoint_store.get_watermark(family, rid)
+                wm = container.checkpoint_store.get_watermark(family, sid)
                 sp_cutoffs[family.value] = (
                     wm.sp_finalized_watermark
                     if wm is not None and wm.sp_finalized_watermark is not None
                     else date(1970, 1, 1)
                 )
             for year, month, _ in month_scopes:
-                container.gold_dimensions.build_partition_dimensions(rid, year, month, run_id)
+                container.gold_dimensions.build_partition_dimensions(sid, year, month, run_id)
                 det_rows, grid_rows = container.gold_harmonization.build_partition(
-                    region_id=rid,
+                    shard_id=sid,
                     year=year,
                     month=month,
                     sp_cutoffs=sp_cutoffs,
                     effective_cutoff_date=cutoff,
                     run_id=run_id,
                 )
-                part_key = f"region_id={rid}/year={year}/month={month}"
+                part_key = f"shard_id={sid}/year={year}/month={month}"
                 commits.append(PartitionCommitResult("fact_fire_detections", part_key, det_rows))
                 commits.append(
                     PartitionCommitResult("fact_grid_daily_fire_state", part_key, grid_rows)
@@ -359,8 +359,8 @@ def harmonize(
 
 @app.command("reconcile-sp")
 def reconcile_sp(
-    region: Annotated[
-        list[str] | None, typer.Option("--region", help="Target region_id filter.")
+    shard: Annotated[
+        list[str] | None, typer.Option("--shard", help="Target shard_id filter.")
     ] = None,
     lookback_days: Annotated[
         int, typer.Option("--lookback-days", min=1, help="Backfill lookback days if unseeded.")
@@ -381,7 +381,7 @@ def reconcile_sp(
     async def _action(container: PyroSyncContainer) -> int:
         summary = await container.sp_backfill_reconciler.reconcile(
             ReconcileSPRequest(
-                region_ids=tuple(region) if region else (),
+                shard_ids=tuple(shard) if shard else (),
                 lookback_days=lookback_days,
                 as_of_date=parsed_as_of,
             )
@@ -406,8 +406,8 @@ def run_all(
         str, typer.Option("--start-date", help="Inclusive start date YYYY-MM-DD.")
     ],
     end_date: Annotated[str, typer.Option("--end-date", help="Inclusive end date YYYY-MM-DD.")],
-    region: Annotated[
-        list[str] | None, typer.Option("--region", help="Target region_id filter.")
+    shard: Annotated[
+        list[str] | None, typer.Option("--shard", help="Target shard_id filter.")
     ] = None,
     source_api: Annotated[
         list[SourceAPI] | None, typer.Option("--source-api", help="NASA SourceAPI filter.")
@@ -452,7 +452,7 @@ def run_all(
             RunPipelineRequest(
                 start_date=start,
                 end_date=end,
-                region_ids=tuple(region) if region else (),
+                shard_ids=tuple(shard) if shard else (),
                 source_apis=apis,
                 include_static=include_static,
                 fail_fast=fail_fast or container.settings.fail_fast,
@@ -475,8 +475,8 @@ def run_all(
 
 @app.command("inspect-watermarks")
 def inspect_watermarks(
-    region: Annotated[
-        list[str] | None, typer.Option("--region", help="Target region_id filter.")
+    shard: Annotated[
+        list[str] | None, typer.Option("--shard", help="Target shard_id filter.")
     ] = None,
     data_dir: Annotated[
         Path | None, typer.Option("--data-dir", help="Override lakehouse root directory.")
@@ -488,25 +488,25 @@ def inspect_watermarks(
     """Inspects persisted SQLite WAL SP and NRT partition watermarks."""
 
     async def _action(container: PyroSyncContainer) -> int:
-        known_ids = tuple(r.region_id for r in container.regions)
-        target_ids = tuple(region) if region else known_ids
-        for rid in target_ids:
-            if rid not in known_ids:
-                raise ConfigurationError(f"Unknown region_id requested: {rid!r}")
+        known_ids = tuple(s.shard_id for s in container.shards)
+        target_ids = tuple(shard) if shard else known_ids
+        for sid in target_ids:
+            if sid not in known_ids:
+                raise ConfigurationError(f"Unknown shard_id requested: {sid!r}")
 
         table = Table(title="PyroSync Partition Watermarks", box=box.SIMPLE)
-        table.add_column("Region")
+        table.add_column("Shard")
         table.add_column("Sensor Family")
         table.add_column("SP Finalized")
         table.add_column("NRT Watermark")
         table.add_column("Max SP Avail")
         table.add_column("Updated At UTC")
 
-        for rid in target_ids:
+        for sid in target_ids:
             for family in SensorFamily:
-                wm = container.checkpoint_store.get_watermark(family, rid)
+                wm = container.checkpoint_store.get_watermark(family, sid)
                 table.add_row(
-                    rid,
+                    sid,
                     family.value,
                     wm.sp_finalized_watermark.isoformat()
                     if wm and wm.sp_finalized_watermark

@@ -55,7 +55,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         frp_calibration_strategy: FrpCalibrationStrategy,
         clustering_strategy: FireEventClusteringStrategyPort,
         *,
-        h3_resolution: int = 7,
+        h3_resolution: int = 6,
         sub_h3_resolution: int = 8,
         halo_hours: int = 24,
         clear_land_threshold: float = DEFAULT_CLEAR_LAND_THRESHOLD,
@@ -75,7 +75,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
 
     def _capture_prior_event_years(
         self,
-        region_id: str,
+        shard_id: str,
         part_filter: pl.Expr,
     ) -> set[int]:
         prior_keys_df = (
@@ -94,7 +94,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
             self._gold.scan(
                 "dim_fire_event",
                 columns=["fire_event_key", "year"],
-                filters=pl.col("region_id") == region_id,
+                filters=pl.col("shard_id") == shard_id,
                 expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
             )
             .join(prior_keys_df.lazy(), on="fire_event_key", how="semi")
@@ -106,7 +106,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
 
     def build_partition(
         self,
-        region_id: str,
+        shard_id: str,
         year: int,
         month: int,
         sp_cutoffs: dict[str, date],
@@ -115,9 +115,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
     ) -> tuple[int, int]:
         """Builds Gold fact partitions and reconciles dim_fire_event across affected years."""
         part_filter = (
-            (pl.col("region_id") == region_id)
-            & (pl.col("year") == year)
-            & (pl.col("month") == month)
+            (pl.col("shard_id") == shard_id) & (pl.col("year") == year) & (pl.col("month") == month)
         )
         _, last_dom = calendar.monthrange(year, month)
         month_start = date(year, month, 1)
@@ -131,13 +129,13 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         )
 
         # Capture prior fire_event_keys & origin years BEFORE overwriting fact_fire_detections
-        prior_event_years = self._capture_prior_event_years(region_id, part_filter)
+        prior_event_years = self._capture_prior_event_years(shard_id, part_filter)
 
         # 1. Scan halo-expanded Silver detections, reconcile SP/NRT, calibrate FRP, enrich grid
         halo_raw_lf = self._silver.scan(
             "silver_firms_detections",
             filters=(
-                (pl.col("region_id") == region_id)
+                (pl.col("shard_id") == shard_id)
                 & (pl.col("acq_date") >= halo_start_dt.date())
                 & (pl.col("acq_date") <= month_end)
             ),
@@ -159,7 +157,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
             "fact_fire_detections",
             columns=["detection_sk", "fire_event_key"],
             filters=(
-                (pl.col("region_id") == region_id)
+                (pl.col("shard_id") == shard_id)
                 & ~((pl.col("year") == year) & (pl.col("month") == month))
                 & (pl.col("acq_datetime_utc") >= halo_start_dt)
                 & (pl.col("acq_datetime_utc") < month_start_dt)
@@ -171,7 +169,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         clustered_lf, touched_keys_lf = self._clustering.cluster_events(
             target_month_lf,
             grid_halo,
-            region_id,
+            shard_id,
             year,
             month,
             prior_committed_events_lf,
@@ -180,7 +178,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
             self._gold.scan(
                 "dim_fire_event",
                 columns=["fire_event_key", "year"],
-                filters=pl.col("region_id") == region_id,
+                filters=pl.col("shard_id") == shard_id,
                 expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
             )
             .join(
@@ -207,12 +205,12 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         )
         veg_lf = self._gold.scan(
             "dim_vegetation_land",
-            filters=(pl.col("region_id") == region_id) & (pl.col("year") == year),
+            filters=(pl.col("shard_id") == shard_id) & (pl.col("year") == year),
             expected_arrow_schema=GOLD_DIM_VEGETATION_LAND_ARROW_SCHEMA,
         )
         h3_dim_lf = self._gold.scan(
             "dim_h3_cell",
-            filters=pl.col("region_id") == region_id,
+            filters=pl.col("shard_id") == shard_id,
             expected_arrow_schema=GOLD_DIM_H3_CELL_ARROW_SCHEMA,
         )
         sensor_dim_lf = self._gold.scan(
@@ -226,7 +224,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
 
         # 3. Aggregate daily observation mask metrics
         daily_mask_lf = (
-            masks_lf.group_by(["region_id", "year", "month", "h3_cell_sk", "obs_date"])
+            masks_lf.group_by(["shard_id", "year", "month", "h3_cell_sk", "obs_date"])
             .agg(
                 [
                     pl.col("clear_land_px").sum(),
@@ -384,7 +382,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         ).select(["date_key", "date_utc", "year", "month"])
 
         grid_scaffold_lf = h3_dim_lf.select(
-            ["h3_cell_sk", "region_id", "merra2_cell_key", "static_water_mask"]
+            ["h3_cell_sk", "shard_id", "merra2_cell_key", "static_water_mask"]
         ).join(month_dates_lf, how="cross")
 
         det_daily_agg = enriched_detections.group_by(["h3_cell_sk", "date_key"]).agg(
@@ -420,8 +418,8 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
             )
             .join(
                 daily_mask_lf,
-                left_on=["region_id", "year", "month", "h3_cell_sk", "date_utc"],
-                right_on=["region_id", "year", "month", "h3_cell_sk", "obs_date"],
+                left_on=["shard_id", "year", "month", "h3_cell_sk", "date_utc"],
+                right_on=["shard_id", "year", "month", "h3_cell_sk", "obs_date"],
                 how="left",
             )
             .join(
@@ -506,11 +504,11 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         )
 
         # 6. Atomic fact commits (retiring stale NRT targets even on 0-detection SP backfills)
-        target_scope: list[tuple[str | int, ...]] = [(region_id, year, month)]
+        target_scope: list[tuple[str | int, ...]] = [(shard_id, year, month)]
         det_rows = self._gold.write_partitioned_atomic(
             enriched_detections,
             dataset_name="fact_fire_detections",
-            partition_cols=["region_id", "year", "month"],
+            partition_cols=["shard_id", "year", "month"],
             expected_arrow_schema=GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA,
             run_id=run_id,
             replace_partitions=True,
@@ -519,7 +517,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         grid_rows = self._gold.write_partitioned_atomic(
             grid_daily_state_lf,
             dataset_name="fact_grid_daily_fire_state",
-            partition_cols=["region_id", "year", "month"],
+            partition_cols=["shard_id", "year", "month"],
             expected_arrow_schema=GOLD_FACT_GRID_DAILY_ARROW_SCHEMA,
             run_id=run_id,
             replace_partitions=True,
@@ -528,7 +526,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
 
         # 7. Recompute dim_fire_event over surviving facts and retire/update affected years
         self._reconcile_dim_fire_event(
-            region_id=region_id,
+            shard_id=shard_id,
             year=year,
             prior_event_years=prior_event_years,
             touched_event_years=touched_event_years,
@@ -540,7 +538,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
     def _reconcile_dim_fire_event(
         self,
         *,
-        region_id: str,
+        shard_id: str,
         year: int,
         prior_event_years: set[int],
         touched_event_years: set[int],
@@ -551,7 +549,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
             "fact_fire_detections",
             columns=[
                 "detection_sk",
-                "region_id",
+                "shard_id",
                 "fire_event_key",
                 "sensor_key",
                 "acq_datetime_utc",
@@ -559,7 +557,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
                 "frp_harmonized_mw",
             ],
             filters=(
-                (pl.col("region_id") == region_id) & (pl.col("fire_event_key") != SENTINEL_STR_KEY)
+                (pl.col("shard_id") == shard_id) & (pl.col("fire_event_key") != SENTINEL_STR_KEY)
             ),
             expected_arrow_schema=GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA,
         )
@@ -570,7 +568,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
                 on="sensor_key",
                 how="left",
             )
-            .group_by(["region_id", "fire_event_key"])
+            .group_by(["shard_id", "fire_event_key"])
             .agg(
                 [
                     pl.col("acq_datetime_utc").min().alias("start_datetime_utc"),
@@ -619,9 +617,9 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         self._gold.write_partitioned_atomic(
             recomputed_lf.filter(pl.col("year").is_in(affected_years)),
             dataset_name="dim_fire_event",
-            partition_cols=["region_id", "year"],
+            partition_cols=["shard_id", "year"],
             expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
             run_id=run_id,
             replace_partitions=True,
-            target_partitions=[(region_id, y) for y in affected_years],
+            target_partitions=[(shard_id, y) for y in affected_years],
         )

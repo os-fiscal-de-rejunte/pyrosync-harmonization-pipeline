@@ -147,15 +147,15 @@ class _RecordingSink(MedallionDatabaseSinkPort):
 
 def _write_minimal_configs(cfg_dir: Path, *, repo_root: Path) -> None:
     cfg_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("settings.yaml", "harmonization.yaml", "regions.yaml", "sensors.yaml"):
+    for name in ("settings.yaml", "harmonization.yaml", "shards.yaml", "sensors.yaml"):
         (cfg_dir / name).write_text(
             (repo_root / "configs" / name).read_text(encoding="utf-8"),
             encoding="utf-8",
         )
 
 
-def test_medallion_dataset_specs_cover_all_19_arrow_schemas_and_ddl_types() -> None:
-    assert len(MEDALLION_DATASET_SPECS) == 19
+def test_medallion_dataset_specs_cover_all_23_arrow_schemas_and_ddl_types() -> None:
+    assert len(MEDALLION_DATASET_SPECS) == 23
     assert set(MEDALLION_DATASET_SPECS) == set(DATASET_SCHEMAS)
 
     by_schema = {"bronze": 0, "silver": 0, "gold": 0}
@@ -164,7 +164,7 @@ def test_medallion_dataset_specs_cover_all_19_arrow_schemas_and_ddl_types() -> N
         assert spec.arrow_schema is DATASET_SCHEMAS[name]
         for col in spec.partition_cols:
             assert col in spec.arrow_schema.names
-    assert by_schema == {"bronze": 5, "silver": 4, "gold": 10}
+    assert by_schema == {"bronze": 6, "silver": 4, "gold": 13}
 
     assert arrow_type_to_postgres(pa.uint64()) == "NUMERIC(20, 0)"
     assert arrow_type_to_postgres(pa.uint32()) == "BIGINT"
@@ -266,7 +266,7 @@ def test_postgres_sink_partition_delete_copy_truncate_and_neon_reconnect() -> No
     firms_lf = pl.DataFrame(
         [
             {
-                "region_id": "cerrado",
+                "shard_id": "81817ffffffffff",
                 "year": 2025,
                 "month": 9,
                 "latitude": -9.0,
@@ -290,12 +290,12 @@ def test_postgres_sink_partition_delete_copy_truncate_and_neon_reconnect() -> No
                 "source_endpoint": "/api/area/csv/key/MODIS_SP",
                 "source_product": "MODIS_SP",
                 "processing_tier": "SP",
-                "partition_key": "region_id=cerrado/year=2025/month=9",
+                "partition_key": "shard_id=81817ffffffffff/year=2025/month=9",
                 "payload_checksum_sha256": "a" * 64,
                 "raw_blob_uri": None,
             },
             {
-                "region_id": "cerrado",
+                "shard_id": "81817ffffffffff",
                 "year": 2025,
                 "month": 10,
                 "latitude": -9.1,
@@ -319,7 +319,7 @@ def test_postgres_sink_partition_delete_copy_truncate_and_neon_reconnect() -> No
                 "source_endpoint": "/api/area/csv/key/MODIS_SP",
                 "source_product": "MODIS_SP",
                 "processing_tier": "SP",
-                "partition_key": "region_id=cerrado/year=2025/month=10",
+                "partition_key": "shard_id=81817ffffffffff/year=2025/month=10",
                 "payload_checksum_sha256": "b" * 64,
                 "raw_blob_uri": None,
             },
@@ -330,8 +330,8 @@ def test_postgres_sink_partition_delete_copy_truncate_and_neon_reconnect() -> No
     synced_part = sink.sync_dataset(
         "bronze_firms_hotspots",
         BRONZE_FIRMS_ARROW_SCHEMA,
-        ("region_id", "year", "month"),
-        [("cerrado", 2025, 9)],
+        ("shard_id", "year", "month"),
+        [("81817ffffffffff", 2025, 9)],
         firms_lf,
     )
     assert synced_part == 1
@@ -341,15 +341,15 @@ def test_postgres_sink_partition_delete_copy_truncate_and_neon_reconnect() -> No
         if q.startswith('DELETE FROM "bronze"."bronze_firms_hotspots"')
     ]
     assert len(delete_calls) == 1
-    assert delete_calls[0][1] == [("cerrado", 2025, 9)]
+    assert delete_calls[0][1] == [("81817ffffffffff", 2025, 9)]
     assert len(live_conn.copied[1][1]) == 1
 
     # Retired 0-row partition still executes DELETE without opening COPY
     synced_empty = sink.sync_dataset(
         "bronze_firms_hotspots",
         BRONZE_FIRMS_ARROW_SCHEMA,
-        ("region_id", "year", "month"),
-        [("cerrado", 2025, 10)],
+        ("shard_id", "year", "month"),
+        [("81817ffffffffff", 2025, 10)],
         pl.LazyFrame(schema=firms_schema),
     )
     assert synced_empty == 0
@@ -374,7 +374,7 @@ def test_mirroring_parquet_repository_commits_and_mirrors_touched_and_retired_pa
         [
             {
                 "merra2_cell_key": 11,
-                "region_id": "cerrado",
+                "shard_id": "81817ffffffffff",
                 "year": 2025,
                 "month": 9,
                 "obs_date": date(2025, 9, 8),
@@ -395,7 +395,7 @@ def test_mirroring_parquet_repository_commits_and_mirrors_touched_and_retired_pa
             },
             {
                 "merra2_cell_key": 12,
-                "region_id": "cerrado",
+                "shard_id": "81817ffffffffff",
                 "year": 2025,
                 "month": 10,
                 "obs_date": date(2025, 10, 1),
@@ -421,33 +421,33 @@ def test_mirroring_parquet_repository_commits_and_mirrors_touched_and_retired_pa
     written = repo.write_partitioned_atomic(
         w_lf,
         "silver_meteorology_daily",
-        ("region_id", "year", "month"),
+        ("shard_id", "year", "month"),
         SILVER_WEATHER_ARROW_SCHEMA,
         run_id="r-1",
     )
     assert written == 2
     assert sink.calls[0] == (
         "silver_meteorology_daily",
-        ("region_id", "year", "month"),
-        (("cerrado", 2025, 10), ("cerrado", 2025, 9)),
+        ("shard_id", "year", "month"),
+        (("81817ffffffffff", 2025, 10), ("81817ffffffffff", 2025, 9)),
         2,
     )
 
-    # Zero-row retirement of (cerrado, 2025, 10) removes local leaf AND forwards retired tuple
+    # Zero-row retirement removes local leaf AND forwards retired tuple
     retired = repo.write_partitioned_atomic(
         pl.LazyFrame(schema=w_schema),
         "silver_meteorology_daily",
-        ("region_id", "year", "month"),
+        ("shard_id", "year", "month"),
         SILVER_WEATHER_ARROW_SCHEMA,
         run_id="r-2",
         replace_partitions=True,
-        target_partitions=[("cerrado", 2025, 10)],
+        target_partitions=[("81817ffffffffff", 2025, 10)],
     )
     assert retired == 0
     assert sink.calls[1] == (
         "silver_meteorology_daily",
-        ("region_id", "year", "month"),
-        (("cerrado", 2025, 10),),
+        ("shard_id", "year", "month"),
+        (("81817ffffffffff", 2025, 10),),
         0,
     )
     assert (

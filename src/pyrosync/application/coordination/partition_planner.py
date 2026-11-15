@@ -12,7 +12,7 @@ from typing import Literal
 import pyproj
 
 from pyrosync.application.dto.partition_plan import ExecutionPlan, PartitionWorkUnit
-from pyrosync.domain.models.entities import RegionSpec, SensorSpec
+from pyrosync.domain.models.entities import SensorSpec, SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SensorFamily, SourceAPI
 from pyrosync.domain.models.value_objects import BoundingBox, DateWindow, SpatialTile
 from pyrosync.domain.ports.decoders import SpatialTileResolverPort
@@ -121,7 +121,7 @@ def _snap_merra2_points(bbox: BoundingBox) -> list[tuple[float, float]]:
 
 
 def _plan_power_tiles(
-    region_id: str,
+    shard_id: str,
     bbox: BoundingBox,
     *,
     point_fallback: bool,
@@ -139,7 +139,7 @@ def _plan_power_tiles(
             )
             tiles.append(
                 SpatialTile(
-                    tile_id=f"{region_id}_point_{idx:03d}",
+                    tile_id=f"{shard_id}_point_{idx:03d}",
                     bbox=pt_box,
                     center_lat=pt_lat,
                     center_lon=pt_lon,
@@ -156,7 +156,7 @@ def _plan_power_tiles(
             c_lat, c_lon = sub_box.center
             result.append(
                 SpatialTile(
-                    tile_id=f"{region_id}_pwr_r{row_idx:02d}_c{col_idx:02d}",
+                    tile_id=f"{shard_id}_pwr_r{row_idx:02d}_c{col_idx:02d}",
                     bbox=sub_box,
                     center_lat=c_lat,
                     center_lon=c_lon,
@@ -166,7 +166,7 @@ def _plan_power_tiles(
 
 
 def _plan_ornl_tiles(
-    region_id: str,
+    shard_id: str,
     bbox: BoundingBox,
     *,
     max_spacing_km: float = 170.0,
@@ -196,7 +196,7 @@ def _plan_ornl_tiles(
             c_lat, c_lon = sub_box.center
             tiles.append(
                 SpatialTile(
-                    tile_id=f"{region_id}_ornl_r{row_idx:02d}_c{col_idx:02d}",
+                    tile_id=f"{shard_id}_ornl_r{row_idx:02d}_c{col_idx:02d}",
                     bbox=sub_box,
                     center_lat=round(c_lat, 5),
                     center_lon=round(c_lon, 5),
@@ -207,7 +207,7 @@ def _plan_ornl_tiles(
 
 def _build_unit_key(
     source_api: SourceAPI,
-    region_id: str,
+    shard_id: str,
     product: str,
     tier: ProcessingTier,
     window: DateWindow,
@@ -218,7 +218,7 @@ def _build_unit_key(
     tile_id = tile.tile_id if tile is not None else "full"
     phase = "final" if is_finalized_sp else "interim"
     raw = (
-        f"{source_api.value}|{region_id}|{product}|{tier.value}|"
+        f"{source_api.value}|{shard_id}|{product}|{tier.value}|"
         f"{window.start.isoformat()}|{window.end.isoformat()}|{tile_id}|{phase}"
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -257,7 +257,7 @@ class PartitionPlanner:
 
     def build_plan(
         self,
-        regions: Sequence[RegionSpec],
+        shards: Sequence[SpatialShardSpec],
         sensors: Sequence[SensorSpec],
         start_date: date,
         end_date: date,
@@ -274,24 +274,24 @@ class PartitionPlanner:
         units: list[PartitionWorkUnit] = []
         month_windows = iter_month_windows(start_date, end_date)
 
-        for region in regions:
+        for shard in shards:
             if SourceAPI.FIRMS in enabled_apis:
                 units.extend(
-                    self._plan_firms_units(region, sensors, month_windows, sp_cutoffs_by_family)
+                    self._plan_firms_units(shard, sensors, month_windows, sp_cutoffs_by_family)
                 )
             if SourceAPI.POWER in enabled_apis and start_date <= power_max_date:
                 power_months = iter_month_windows(start_date, power_max_date)
-                units.extend(self._plan_power_units(region, power_months))
+                units.extend(self._plan_power_units(shard, power_months))
             if SourceAPI.ORNL_MODIS in enabled_apis:
                 units.extend(
-                    self._plan_ornl_units(region, sensors, month_windows, sp_cutoffs_by_family)
+                    self._plan_ornl_units(shard, sensors, month_windows, sp_cutoffs_by_family)
                 )
             if SourceAPI.CMR_LPDAAC in enabled_apis:
                 units.extend(
-                    self._plan_cmr_units(region, sensors, month_windows, sp_cutoffs_by_family)
+                    self._plan_cmr_units(shard, sensors, month_windows, sp_cutoffs_by_family)
                 )
             if SourceAPI.APPEEARS in enabled_apis and include_static:
-                units.extend(self._plan_appeears_units(region, start_date, end_date))
+                units.extend(self._plan_appeears_units(shard, start_date, end_date))
 
         return ExecutionPlan(
             units=tuple(units),
@@ -301,7 +301,7 @@ class PartitionPlanner:
 
     def _plan_firms_units(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         sensors: Sequence[SensorSpec],
         month_windows: Sequence[tuple[int, int, DateWindow]],
         sp_cutoffs_by_family: dict[SensorFamily, date],
@@ -318,7 +318,7 @@ class PartitionPlanner:
 
             for year, month, m_win in month_windows:
                 month_finalized = m_win.end <= sp_cutoff
-                part_key = f"region_id={region.region_id}/year={year}/month={month}"
+                part_key = f"shard_id={shard.shard_id}/year={year}/month={month}"
                 for tier, tier_win in _split_tier(m_win, sp_cutoff):
                     product = (
                         sensor.firms_sp_source
@@ -331,7 +331,7 @@ class PartitionPlanner:
                             PartitionWorkUnit(
                                 unit_key=_build_unit_key(
                                     SourceAPI.FIRMS,
-                                    region.region_id,
+                                    shard.shard_id,
                                     product,
                                     tier,
                                     chunk,
@@ -339,14 +339,14 @@ class PartitionPlanner:
                                     is_finalized_sp=is_fin,
                                 ),
                                 source_api=SourceAPI.FIRMS,
-                                region_id=region.region_id,
+                                shard_id=shard.shard_id,
                                 product=product,
                                 tier=tier,
                                 window=chunk,
                                 tile=None,
                                 partition_key=part_key,
                                 target_dataset="bronze_firms_hotspots",
-                                partition_tuple=(region.region_id, year, month),
+                                partition_tuple=(shard.shard_id, year, month),
                                 is_finalized_sp=is_fin,
                             )
                         )
@@ -354,35 +354,39 @@ class PartitionPlanner:
 
     def _plan_power_units(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         month_windows: Sequence[tuple[int, int, DateWindow]],
     ) -> list[PartitionWorkUnit]:
-        tiles = _plan_power_tiles(
-            region.region_id, region.bbox, point_fallback=self._power_point_fallback
-        )
+        tiles: list[SpatialTile] = []
+        for sub_box in shard.span.split_antimeridian():
+            tiles.extend(
+                _plan_power_tiles(
+                    shard.shard_id, sub_box, point_fallback=self._power_point_fallback
+                )
+            )
         units: list[PartitionWorkUnit] = []
         for year, month, m_win in month_windows:
-            part_key = f"region_id={region.region_id}/year={year}/month={month}"
+            part_key = f"shard_id={shard.shard_id}/year={year}/month={month}"
             for tile in tiles:
                 units.append(
                     PartitionWorkUnit(
                         unit_key=_build_unit_key(
                             SourceAPI.POWER,
-                            region.region_id,
+                            shard.shard_id,
                             "POWER_MERRA2",
                             ProcessingTier.REANALYSIS,
                             m_win,
                             tile,
                         ),
                         source_api=SourceAPI.POWER,
-                        region_id=region.region_id,
+                        shard_id=shard.shard_id,
                         product="POWER_MERRA2",
                         tier=ProcessingTier.REANALYSIS,
                         window=m_win,
                         tile=tile,
                         partition_key=part_key,
                         target_dataset="bronze_power_daily",
-                        partition_tuple=(region.region_id, year, month),
+                        partition_tuple=(shard.shard_id, year, month),
                         is_finalized_sp=False,
                     )
                 )
@@ -390,7 +394,7 @@ class PartitionPlanner:
 
     def _plan_ornl_units(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         sensors: Sequence[SensorSpec],
         month_windows: Sequence[tuple[int, int, DateWindow]],
         sp_cutoffs_by_family: dict[SensorFamily, date],
@@ -399,12 +403,12 @@ class PartitionPlanner:
         if not ornl_products:
             return []
         tiles = _plan_ornl_tiles(
-            region.region_id, region.bbox, max_spacing_km=self._ornl_max_spacing_km
+            shard.shard_id, shard.primary_bbox, max_spacing_km=self._ornl_max_spacing_km
         )
         modis_cutoff = sp_cutoffs_by_family.get(SensorFamily.MODIS, date(1970, 1, 1))
         units: list[PartitionWorkUnit] = []
         for year, month, m_win in month_windows:
-            part_key = f"region_id={region.region_id}/year={year}/month={month}"
+            part_key = f"shard_id={shard.shard_id}/year={year}/month={month}"
             month_finalized = m_win.end <= modis_cutoff
             for product in ornl_products:
                 for tile in tiles:
@@ -412,7 +416,7 @@ class PartitionPlanner:
                         PartitionWorkUnit(
                             unit_key=_build_unit_key(
                                 SourceAPI.ORNL_MODIS,
-                                region.region_id,
+                                shard.shard_id,
                                 product,
                                 ProcessingTier.SP,
                                 m_win,
@@ -420,14 +424,14 @@ class PartitionPlanner:
                                 is_finalized_sp=month_finalized,
                             ),
                             source_api=SourceAPI.ORNL_MODIS,
-                            region_id=region.region_id,
+                            shard_id=shard.shard_id,
                             product=product,
                             tier=ProcessingTier.SP,
                             window=m_win,
                             tile=tile,
                             partition_key=part_key,
                             target_dataset="bronze_ornl_modis_subsets",
-                            partition_tuple=(region.region_id, year, month),
+                            partition_tuple=(shard.shard_id, year, month),
                             is_finalized_sp=month_finalized,
                         )
                     )
@@ -435,7 +439,7 @@ class PartitionPlanner:
 
     def _plan_cmr_units(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         sensors: Sequence[SensorSpec],
         month_windows: Sequence[tuple[int, int, DateWindow]],
         sp_cutoffs_by_family: dict[SensorFamily, date],
@@ -449,11 +453,16 @@ class PartitionPlanner:
             products = sorted(
                 {s.cmr_gridded_short_name for s in sensors if s.cmr_gridded_short_name is not None}
             )
-            c_lat, c_lon = region.bbox.center
-            sin_ids = self._tile_resolver.resolve_sinusoidal_tiles(region)
+            c_lat, c_lon = shard.center_lat, shard.center_lon
+            sin_ids = self._tile_resolver.resolve_sinusoidal_tiles(shard)
             tiles = (
                 [
-                    SpatialTile(tile_id=tid, bbox=region.bbox, center_lat=c_lat, center_lon=c_lon)
+                    SpatialTile(
+                        tile_id=tid,
+                        bbox=shard.primary_bbox,
+                        center_lat=c_lat,
+                        center_lon=c_lon,
+                    )
                     for tid in sin_ids
                 ]
                 if sin_ids
@@ -466,7 +475,7 @@ class PartitionPlanner:
         viirs_cutoff = sp_cutoffs_by_family.get(SensorFamily.VIIRS, date(1970, 1, 1))
         units: list[PartitionWorkUnit] = []
         for year, month, m_win in month_windows:
-            part_key = f"region_id={region.region_id}/year={year}/month={month}"
+            part_key = f"shard_id={shard.shard_id}/year={year}/month={month}"
             month_finalized = m_win.end <= viirs_cutoff
             for product in products:
                 for tile in tiles:
@@ -474,7 +483,7 @@ class PartitionPlanner:
                         PartitionWorkUnit(
                             unit_key=_build_unit_key(
                                 SourceAPI.CMR_LPDAAC,
-                                region.region_id,
+                                shard.shard_id,
                                 product,
                                 ProcessingTier.SP,
                                 m_win,
@@ -482,14 +491,14 @@ class PartitionPlanner:
                                 is_finalized_sp=month_finalized,
                             ),
                             source_api=SourceAPI.CMR_LPDAAC,
-                            region_id=region.region_id,
+                            shard_id=shard.shard_id,
                             product=product,
                             tier=ProcessingTier.SP,
                             window=m_win,
                             tile=tile,
                             partition_key=part_key,
                             target_dataset="bronze_cmr_viirs_granules",
-                            partition_tuple=(region.region_id, year, month),
+                            partition_tuple=(shard.shard_id, year, month),
                             is_finalized_sp=month_finalized,
                         )
                     )
@@ -497,7 +506,7 @@ class PartitionPlanner:
 
     def _plan_appeears_units(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         start_date: date,
         end_date: date,
     ) -> list[PartitionWorkUnit]:
@@ -505,7 +514,7 @@ class PartitionPlanner:
             PartitionWorkUnit(
                 unit_key=_build_unit_key(
                     SourceAPI.APPEEARS,
-                    region.region_id,
+                    shard.shard_id,
                     "NASADEM_HGT.001",
                     ProcessingTier.STATIC,
                     DateWindow(date(2000, 2, 11), date(2000, 2, 20)),
@@ -513,20 +522,20 @@ class PartitionPlanner:
                     is_finalized_sp=True,
                 ),
                 source_api=SourceAPI.APPEEARS,
-                region_id=region.region_id,
+                shard_id=shard.shard_id,
                 product="NASADEM_HGT.001",
                 tier=ProcessingTier.STATIC,
                 window=DateWindow(date(2000, 2, 11), date(2000, 2, 20)),
                 tile=None,
-                partition_key=f"region_id={region.region_id}/year=2000",
+                partition_key=f"shard_id={shard.shard_id}/year=2000",
                 target_dataset="bronze_appeears_rasters",
-                partition_tuple=(region.region_id, 2000),
+                partition_tuple=(shard.shard_id, 2000),
                 is_finalized_sp=True,
             )
         ]
 
         for year in range(start_date.year, end_date.year + 1):
-            part_key = f"region_id={region.region_id}/year={year}"
+            part_key = f"shard_id={shard.shard_id}/year={year}"
             for product in self._appeears_products:
                 base_id = product.upper().split(".", 1)[0]
                 if base_id == "MCD12Q1":
@@ -542,21 +551,21 @@ class PartitionPlanner:
                     PartitionWorkUnit(
                         unit_key=_build_unit_key(
                             SourceAPI.APPEEARS,
-                            region.region_id,
+                            shard.shard_id,
                             product,
                             ProcessingTier.STATIC,
                             win,
                             None,
                         ),
                         source_api=SourceAPI.APPEEARS,
-                        region_id=region.region_id,
+                        shard_id=shard.shard_id,
                         product=product,
                         tier=ProcessingTier.STATIC,
                         window=win,
                         tile=None,
                         partition_key=part_key,
                         target_dataset="bronze_appeears_rasters",
-                        partition_tuple=(region.region_id, year),
+                        partition_tuple=(shard.shard_id, year),
                         is_finalized_sp=False,
                     )
                 )

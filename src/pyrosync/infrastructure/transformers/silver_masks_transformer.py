@@ -29,7 +29,7 @@ from pyrosync.domain.ports.transformers import SilverTransformerPort
 
 
 class _BronzeMasksInputContract(pa_pl.DataFrameModel):
-    region_id: pat.Series[pl.Utf8]
+    shard_id: pat.Series[pl.Utf8]
     year: pat.Series[pl.Int16]
     month: pat.Series[pl.Int8]
     obs_date: pat.Series[pl.Date]
@@ -46,7 +46,7 @@ class _BronzeMasksInputContract(pa_pl.DataFrameModel):
 class SilverMasksTransformer(SilverTransformerPort):
     """Aggregates Bronze pixel-level MODIS/VIIRS FireMask+QA LazyFrames into H3 Res 7 masks."""
 
-    def __init__(self, h3_res: int = 7) -> None:
+    def __init__(self, h3_res: int = 6) -> None:
         self._h3_res = h3_res
 
     def transform(self, bronze_lf: pl.LazyFrame, run_id: str) -> tuple[pl.LazyFrame, pl.LazyFrame]:
@@ -108,9 +108,6 @@ class SilverMasksTransformer(SilverTransformerPort):
                 plh3.latlng_to_cell(
                     "latitude", "longitude", self._h3_res, return_dtype=pl.UInt64
                 ).alias("h3_cell_sk"),
-                plh3.latlng_to_cell(
-                    "latitude", "longitude", self._h3_res, return_dtype=pl.Utf8
-                ).alias("h3_index_res7"),
                 fire_cond.alias("_is_fire"),
                 bowtie_cond.alias("_raw_bowtie"),
                 glint_cond.alias("_raw_glint"),
@@ -170,12 +167,11 @@ class SilverMasksTransformer(SilverTransformerPort):
         )
 
         group_cols = [
-            "region_id",
+            "shard_id",
             "year",
             "month",
             "obs_date",
             "h3_cell_sk",
-            "h3_index_res7",
             "sensor_code",
             "sensor_family",
             "processing_tier",
@@ -205,6 +201,7 @@ class SilverMasksTransformer(SilverTransformerPort):
                 (pl.col("_qa_valid_px").cast(pl.Float32) / pl.col("total_px").cast(pl.Float32))
                 .cast(pl.Float32)
                 .alias("qa_valid_fraction"),
+                plh3.int_to_str("h3_cell_sk").cast(pl.Utf8).alias("h3_index_res7"),
             )
             .drop("_qa_valid_px")
         )

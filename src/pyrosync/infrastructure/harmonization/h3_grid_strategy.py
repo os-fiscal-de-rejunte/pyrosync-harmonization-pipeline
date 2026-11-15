@@ -43,23 +43,28 @@ class H3HexGridStrategy(SpatialGridStrategyPort):
             .otherwise(0.0)
         )
 
+        exprs = [
+            plh3.latlng_to_cell("_h3_lat", "_h3_lon", h3_resolution, return_dtype=pl.UInt64).alias(
+                "h3_cell_sk"
+            ),
+            plh3.latlng_to_cell("_h3_lat", "_h3_lon", 7, return_dtype=pl.Utf8).alias(
+                "h3_index_res7"
+            ),
+        ]
+        if sub_col != "h3_index_res7":
+            exprs.append(
+                plh3.latlng_to_cell(
+                    "_h3_lat", "_h3_lon", sub_h3_resolution, return_dtype=pl.Utf8
+                ).alias(sub_col)
+            )
+        exprs.append(frp_density_expr(frp_col, "pixel_area_km2").alias("frp_density_mw_km2"))
+
         return (
             detections_lf.with_columns(
                 safe_lat.alias("_h3_lat"),
                 safe_lon.alias("_h3_lon"),
                 area_expr,
             )
-            .with_columns(
-                plh3.latlng_to_cell(
-                    "_h3_lat", "_h3_lon", h3_resolution, return_dtype=pl.UInt64
-                ).alias("h3_cell_sk"),
-                plh3.latlng_to_cell(
-                    "_h3_lat", "_h3_lon", h3_resolution, return_dtype=pl.Utf8
-                ).alias(f"h3_index_res{h3_resolution}"),
-                plh3.latlng_to_cell(
-                    "_h3_lat", "_h3_lon", sub_h3_resolution, return_dtype=pl.Utf8
-                ).alias(sub_col),
-                frp_density_expr(frp_col, "pixel_area_km2").alias("frp_density_mw_km2"),
-            )
+            .with_columns(exprs)
             .drop(["_h3_lat", "_h3_lon"])
         )

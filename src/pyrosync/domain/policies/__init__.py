@@ -8,9 +8,11 @@ from pyrosync.domain.policies.frp_calibration import (
 )
 from pyrosync.domain.policies.global_sharding import (
     boundary_geo_span_from_h3,
+    preset_covering_shard_ids,
     resolve_shard_id_expr,
     shard_halo_ids,
     shard_owner_for_cell,
+    shards_from_aoi_presets,
 )
 from pyrosync.domain.policies.observation_mask import (
     DEFAULT_CLEAR_LAND_THRESHOLD,
@@ -51,7 +53,7 @@ from pyrosync.domain.policies.sp_nrt_reconciliation import (
     is_sp_finalized_expr,
     reconcile_sp_and_nrt_lazy,
 )
-from pyrosync.domain.policies.spatial_poly import _region_to_h3_poly
+from pyrosync.domain.policies.spatial_poly import geojson_or_bbox_to_h3_poly, shard_to_h3_poly
 
 __all__ = [
     "DEFAULT_CLEAR_LAND_THRESHOLD",
@@ -59,7 +61,6 @@ __all__ = [
     "DEFAULT_MODIS_EQUIV_MDL_MW",
     "MODIS_NADIR_AREA_KM2",
     "VIIRS_NADIR_AREA_KM2",
-    "_region_to_h3_poly",
     "above_modis_equiv_mdl_expr",
     "boundary_geo_span_from_h3",
     "calibrated_frp_expr",
@@ -74,15 +75,19 @@ __all__ = [
     "estimate_scan_angle_deg",
     "estimate_scan_angle_deg_expr",
     "frp_density_expr",
+    "geojson_or_bbox_to_h3_poly",
     "is_sp_finalized_expr",
     "local_solar_hour_expr",
     "modis_qa_is_valid_expr",
     "modis_qa_is_water_expr",
     "pixel_area_km2_expr",
+    "preset_covering_shard_ids",
     "reconcile_sp_and_nrt_lazy",
     "resolve_shard_id_expr",
     "shard_halo_ids",
     "shard_owner_for_cell",
+    "shard_to_h3_poly",
+    "shards_from_aoi_presets",
     "viirs_aggregation_zone_expr",
     "vnp14a1_qa_has_adjacent_cloud_expr",
     "vnp14a1_qa_has_adjacent_water_expr",

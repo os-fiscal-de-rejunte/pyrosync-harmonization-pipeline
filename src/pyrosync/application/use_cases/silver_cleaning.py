@@ -23,7 +23,7 @@ from pyrosync.domain.contracts.arrow_schemas import (
     SILVER_WEATHER_ARROW_SCHEMA,
 )
 from pyrosync.domain.exceptions import ConfigurationError
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import SpatialShardSpec
 from pyrosync.domain.ports.repositories import (
     PartitionedParquetRepositoryPort,
     QuarantineSinkPort,
@@ -45,7 +45,7 @@ class SilverCleaningUseCase:
         transformers: Mapping[str, SilverTransformerPort],
         logger: TelemetryLoggerPort,
         metrics: MetricsCollectorPort,
-        regions: Sequence[RegionSpec],
+        shards: Sequence[SpatialShardSpec],
     ) -> None:
         self._bronze = bronze_repo
         self._silver = silver_repo
@@ -53,18 +53,18 @@ class SilverCleaningUseCase:
         self._transformers = dict(transformers)
         self._logger = logger
         self._metrics = metrics
-        self._regions_by_id = {r.region_id: r for r in regions}
+        self._shards_by_id = {s.shard_id: s for s in shards}
 
     def execute(self, request: CleanRequest) -> LayerExecutionSummary:
         """Executes Silver validation, standardization, and dead-letter quarantine routing."""
         t0 = time.perf_counter()
         run_id = request.run_id or f"silver-{uuid4().hex[:12]}"
-        target_regions = (
-            list(request.region_ids) if request.region_ids else list(self._regions_by_id.keys())
+        target_shards = (
+            list(request.shard_ids) if request.shard_ids else list(self._shards_by_id.keys())
         )
-        for rid in target_regions:
-            if rid not in self._regions_by_id:
-                raise ConfigurationError(f"Unknown region_id requested: {rid!r}")
+        for sid in target_shards:
+            if sid not in self._shards_by_id:
+                raise ConfigurationError(f"Unknown shard_id requested: {sid!r}")
 
         active_keys = request.datasets or tuple(
             k for k in _ALL_SILVER_KEYS if k in self._transformers
@@ -82,15 +82,15 @@ class SilverCleaningUseCase:
         total_rows = 0
         total_quarantined = 0
 
-        for region_id in target_regions:
+        for shard_id in target_shards:
             for year, month, _ in month_scopes:
                 part_filter = (
-                    (pl.col("region_id") == region_id)
+                    (pl.col("shard_id") == shard_id)
                     & (pl.col("year") == year)
                     & (pl.col("month") == month)
                 )
-                part_key = f"region_id={region_id}/year={year}/month={month}"
-                target_part: list[tuple[str | int, ...]] = [(region_id, year, month)]
+                part_key = f"shard_id={shard_id}/year={year}/month={month}"
+                target_part: list[tuple[str | int, ...]] = [(shard_id, year, month)]
 
                 if "firms" in active_keys:
                     bronze_lf = self._bronze.scan(
@@ -105,7 +105,7 @@ class SilverCleaningUseCase:
                     rows = self._silver.write_partitioned_atomic(
                         valid_lf,
                         dataset_name="silver_firms_detections",
-                        partition_cols=["region_id", "year", "month"],
+                        partition_cols=["shard_id", "year", "month"],
                         expected_arrow_schema=SILVER_FIRMS_ARROW_SCHEMA,
                         run_id=run_id,
                         replace_partitions=True,
@@ -143,7 +143,7 @@ class SilverCleaningUseCase:
                     rows = self._silver.write_partitioned_atomic(
                         valid_lf,
                         dataset_name="silver_observation_masks",
-                        partition_cols=["region_id", "year", "month"],
+                        partition_cols=["shard_id", "year", "month"],
                         expected_arrow_schema=SILVER_MASKS_ARROW_SCHEMA,
                         run_id=run_id,
                         replace_partitions=True,
@@ -173,7 +173,7 @@ class SilverCleaningUseCase:
                     rows = self._silver.write_partitioned_atomic(
                         valid_lf,
                         dataset_name="silver_meteorology_daily",
-                        partition_cols=["region_id", "year", "month"],
+                        partition_cols=["shard_id", "year", "month"],
                         expected_arrow_schema=SILVER_WEATHER_ARROW_SCHEMA,
                         run_id=run_id,
                         replace_partitions=True,
@@ -195,7 +195,7 @@ class SilverCleaningUseCase:
                 for year in years:
                     # Include NASADEM year=2000 so terrain broadcasts to target year
                     scan_years = sorted({year, 2000})
-                    land_filter = (pl.col("region_id") == region_id) & pl.col("year").is_in(
+                    land_filter = (pl.col("shard_id") == shard_id) & pl.col("year").is_in(
                         scan_years
                     )
                     bronze_lf = self._bronze.scan(
@@ -216,18 +216,18 @@ class SilverCleaningUseCase:
                     rows = self._silver.write_partitioned_atomic(
                         valid_lf.filter(pl.col("year") == year),
                         dataset_name="silver_land_context",
-                        partition_cols=["region_id", "year"],
+                        partition_cols=["shard_id", "year"],
                         expected_arrow_schema=SILVER_LAND_ARROW_SCHEMA,
                         run_id=run_id,
                         replace_partitions=True,
-                        target_partitions=[(region_id, year)],
+                        target_partitions=[(shard_id, year)],
                     )
                     total_rows += rows
                     total_quarantined += q_rows
                     commits.append(
                         PartitionCommitResult(
                             dataset_name="silver_land_context",
-                            partition_key=f"region_id={region_id}/year={year}",
+                            partition_key=f"shard_id={shard_id}/year={year}",
                             rows_written=rows,
                             quarantined_rows=q_rows,
                         )
@@ -253,12 +253,10 @@ class SilverCleaningUseCase:
             commits=tuple(commits),
         )
 
-    def max_partition_date(self, region_id: str, year: int, month: int) -> date | None:
+    def max_partition_date(self, shard_id: str, year: int, month: int) -> date | None:
         """Returns the latest committed Silver observation/detection date in a month."""
         part_filter = (
-            (pl.col("region_id") == region_id)
-            & (pl.col("year") == year)
-            & (pl.col("month") == month)
+            (pl.col("shard_id") == shard_id) & (pl.col("year") == year) & (pl.col("month") == month)
         )
         candidates: list[date] = []
         for dataset_name, date_col, schema in (

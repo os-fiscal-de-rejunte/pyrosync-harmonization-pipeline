@@ -43,18 +43,18 @@ from pyrosync.domain.contracts.gold_contracts import (
     SENTINEL_END_DATE,
     SENTINEL_H3_SK,
     SENTINEL_INT_KEY,
-    SENTINEL_REGION_ID,
+    SENTINEL_SHARD_ID,
     SENTINEL_STR_KEY,
     find_orphaned_foreign_keys,
     has_unique_primary_key,
 )
-from pyrosync.domain.models.entities import RegionSpec, SensorEpoch, SensorSpec
+from pyrosync.domain.models.entities import SensorEpoch, SensorSpec, SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SensorFamily, SourceAPI
 from pyrosync.domain.models.value_objects import (
-    BoundingBox,
     DateWindow,
+    GeoSpan,
     IngestionAudit,
-    PartitionScope,
+    ShardScope,
     SpatialTile,
 )
 from pyrosync.domain.ports.decoders import SpatialTileResolverPort
@@ -93,25 +93,29 @@ _GOLD_DIM_SCHEMAS = {
 }
 
 
-def _contract_regions() -> list[RegionSpec]:
+def _contract_shards() -> list[SpatialShardSpec]:
     return [
-        RegionSpec(
-            region_id="reg_north",
-            display_name="North Region",
-            bbox=BoundingBox(west=-46.20, south=-8.20, east=-46.02, north=-8.02),
-            h3_resolution=7,
-            sub_h3_resolution=8,
-            timezone_iana="America/Sao_Paulo",
-            fire_season_months=(12, 1),
+        SpatialShardSpec(
+            shard_id="shard_north",
+            shard_resolution=1,
+            center_lat=-8.11,
+            center_lon=-46.11,
+            span=GeoSpan(west=-46.20, south=-8.20, east=-46.02, north=-8.02),
+            neighbor_shard_ids=(),
+            intersecting_tile_ids=("h13v09",),
+            is_land_bearing=True,
+            is_polar_ice=False,
         ),
-        RegionSpec(
-            region_id="reg_south",
-            display_name="South Region",
-            bbox=BoundingBox(west=-48.20, south=-14.20, east=-48.02, north=-14.02),
-            h3_resolution=7,
-            sub_h3_resolution=8,
-            timezone_iana="America/Sao_Paulo",
-            fire_season_months=(12, 1),
+        SpatialShardSpec(
+            shard_id="shard_south",
+            shard_resolution=1,
+            center_lat=-14.11,
+            center_lon=-48.11,
+            span=GeoSpan(west=-48.20, south=-14.20, east=-48.02, north=-14.02),
+            neighbor_shard_ids=(),
+            intersecting_tile_ids=("h13v10",),
+            is_land_bearing=True,
+            is_polar_ice=False,
         ),
     ]
 
@@ -152,7 +156,7 @@ def _contract_sensors() -> list[SensorSpec]:
 
 
 def _firms_bronze_row(
-    region: RegionSpec,
+    shard: SpatialShardSpec,
     lat: float,
     lon: float,
     acq_date: date,
@@ -164,7 +168,7 @@ def _firms_bronze_row(
 ) -> dict[str, object]:
     prod = f"MODIS_{tier.value}" if instrument == "MODIS" else f"VIIRS_NOAA20_{tier.value}"
     return {
-        "region_id": region.region_id,
+        "shard_id": shard.shard_id,
         "year": acq_date.year,
         "month": acq_date.month,
         "latitude": lat,
@@ -189,10 +193,8 @@ def _firms_bronze_row(
         "source_endpoint": "seed://firms",
         "source_product": prod,
         "processing_tier": tier.value,
-        "partition_key": (
-            f"region_id={region.region_id}/year={acq_date.year}/month={acq_date.month}"
-        ),
-        "payload_checksum_sha256": f"chk-{region.region_id}-{acq_date}-{acq_time}",
+        "partition_key": (f"shard_id={shard.shard_id}/year={acq_date.year}/month={acq_date.month}"),
+        "payload_checksum_sha256": f"chk-{shard.shard_id}-{acq_date}-{acq_time}",
         "raw_blob_uri": None,
     }
 
@@ -274,7 +276,7 @@ def _assert_all_gold_contracts(gold_repo: AtomicPartitionedParquetRepository) ->
 
 
 class _BackfillTileResolver(SpatialTileResolverPort):
-    def resolve_sinusoidal_tiles(self, region: RegionSpec) -> tuple[str, ...]:
+    def resolve_sinusoidal_tiles(self, shard: SpatialShardSpec) -> tuple[str, ...]:
         return ("h13v10",)
 
 
@@ -289,9 +291,9 @@ class _BackfillAvailability(DataAvailabilityPort):
 class _BackfillExtractor(DataExtractorPort):
     """Returns 0 detections on FIRMS SP backfill for Jan 2025 so stale NRT rows retire."""
 
-    def __init__(self, api: SourceAPI, regions: list[RegionSpec]) -> None:
+    def __init__(self, api: SourceAPI, shards: list[SpatialShardSpec]) -> None:
         self._api = api
-        self._regions_by_id = {r.region_id: r for r in regions}
+        self._shards_by_id = {s.shard_id: s for s in shards}
 
     @property
     def source_api(self) -> SourceAPI:
@@ -299,18 +301,16 @@ class _BackfillExtractor(DataExtractorPort):
 
     async def extract_partition(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         window: DateWindow,
         tile: SpatialTile | None,
         product: str,
         tier: ProcessingTier,
         run_id: str,
     ) -> tuple[pl.LazyFrame, IngestionAudit]:
-        part_key = (
-            f"region_id={region.region_id}/year={window.start.year}/month={window.start.month}"
-        )
+        part_key = f"shard_id={shard.shard_id}/year={window.start.year}/month={window.start.month}"
         now = datetime(2025, 1, 10, 0, 0, tzinfo=UTC)
-        c_lat, c_lon = region.bbox.center
+        c_lat, c_lon = shard.primary_bbox.center
 
         if self._api == SourceAPI.FIRMS:
             # All 2025-01 FIRMS detections turn out to be NRT false alarms -> 0 SP rows!
@@ -319,7 +319,7 @@ class _BackfillExtractor(DataExtractorPort):
             if window.start.year == 2024:
                 rows = [
                     _firms_bronze_row(
-                        region,
+                        shard,
                         c_lat,
                         c_lon,
                         date(2024, 12, 31),
@@ -343,7 +343,7 @@ class _BackfillExtractor(DataExtractorPort):
             g_lon = round(c_lon / 0.625) * 0.625
             rows = [
                 {
-                    "region_id": region.region_id,
+                    "shard_id": shard.shard_id,
                     "year": window.start.year,
                     "month": window.start.month,
                     "merra2_lat": g_lat,
@@ -378,7 +378,7 @@ class _BackfillExtractor(DataExtractorPort):
         sensor_code = "MODIS_TERRA" if self._api == SourceAPI.ORNL_MODIS else "VIIRS_NOAA20"
         rows = [
             {
-                "region_id": region.region_id,
+                "shard_id": shard.shard_id,
                 "year": window.start.year,
                 "month": window.start.month,
                 "obs_date": window.start,
@@ -406,12 +406,12 @@ class _BackfillExtractor(DataExtractorPort):
 
 
 @pytest.mark.asyncio
-async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backfill(
+async def test_gold_star_snowflake_multi_shard_cross_year_and_zero_row_sp_backfill(
     lakehouse_dirs: dict[str, Path],
 ) -> None:
-    regions = _contract_regions()
+    shards = _contract_shards()
     sensors = _contract_sensors()
-    r_north, r_south = regions
+    s_north, s_south = shards
     now = datetime(2025, 1, 5, 12, 0, tzinfo=UTC)
 
     bronze_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["bronze"])
@@ -424,13 +424,13 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     silver_masks = SilverMasksTransformer()
     silver_weather = SilverWeatherTransformer()
 
-    # Seed Silver FIRMS across TWO regions, TWO months, and cross-year boundary (2024-12 -> 2025-01)
-    n_lat, n_lon = r_north.bbox.center
-    s_lat, s_lon = r_south.bbox.center
+    # Seed Silver FIRMS across TWO shards, TWO months, and cross-year boundary (2024-12 -> 2025-01)
+    n_lat, n_lon = s_north.primary_bbox.center
+    s_lat, s_lon = s_south.primary_bbox.center
     firms_bronze_rows = [
-        # r_north 2024-12 SP cluster (2 detections within 1h) + 1 isolated singleton
+        # s_north 2024-12 SP cluster (2 detections within 1h) + 1 isolated singleton
         _firms_bronze_row(
-            r_north,
+            s_north,
             n_lat,
             n_lon,
             date(2024, 12, 31),
@@ -441,7 +441,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
             42.0,
         ),
         _firms_bronze_row(
-            r_north,
+            s_north,
             n_lat + 0.002,
             n_lon + 0.002,
             date(2024, 12, 31),
@@ -452,7 +452,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
             65.0,
         ),
         _firms_bronze_row(
-            r_north,
+            s_north,
             n_lat,
             n_lon,
             date(2024, 12, 10),
@@ -462,9 +462,9 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
             ProcessingTier.SP,
             20.0,
         ),
-        # r_north 2025-01 NRT continuation within 24h halo of 2024-12-31 cluster
+        # s_north 2025-01 NRT continuation within 24h halo of 2024-12-31 cluster
         _firms_bronze_row(
-            r_north,
+            s_north,
             n_lat + 0.001,
             n_lon + 0.001,
             date(2025, 1, 1),
@@ -474,9 +474,9 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
             ProcessingTier.NRT,
             51.0,
         ),
-        # r_south 2025-01 NRT-only false-alarm cluster (2 detections on 2025-01-02)
+        # s_south 2025-01 NRT-only false-alarm cluster (2 detections on 2025-01-02)
         _firms_bronze_row(
-            r_south,
+            s_south,
             s_lat,
             s_lon,
             date(2025, 1, 2),
@@ -487,7 +487,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
             30.0,
         ),
         _firms_bronze_row(
-            r_south,
+            s_south,
             s_lat + 0.002,
             s_lon + 0.002,
             date(2025, 1, 2),
@@ -505,23 +505,23 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     silver_repo.write_partitioned_atomic(
         valid_firms,
         "silver_firms_detections",
-        ["region_id", "year", "month"],
+        ["shard_id", "year", "month"],
         SILVER_FIRMS_ARROW_SCHEMA,
         "init",
         replace_partitions=True,
         target_partitions=[
-            ("reg_north", 2024, 12),
-            ("reg_north", 2025, 1),
-            ("reg_south", 2024, 12),
-            ("reg_south", 2025, 1),
+            ("shard_north", 2024, 12),
+            ("shard_north", 2025, 1),
+            ("shard_south", 2024, 12),
+            ("shard_south", 2025, 1),
         ],
     )
 
-    # Seed Silver masks (clear land + cloud) across regions/months
+    # Seed Silver masks (clear land + cloud) across shards/months
     mask_schema = arrow_schema_to_polars(BRONZE_MASK_PIXELS_ARROW_SCHEMA)
     mask_rows = []
-    for reg in regions:
-        c_lat, c_lon = reg.bbox.center
+    for shard in shards:
+        c_lat, c_lon = shard.primary_bbox.center
         for obs_dt, fmask in [
             (date(2024, 12, 31), 8),
             (date(2025, 1, 1), 5),
@@ -529,7 +529,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
         ]:
             mask_rows.append(
                 {
-                    "region_id": reg.region_id,
+                    "shard_id": shard.shard_id,
                     "year": obs_dt.year,
                     "month": obs_dt.month,
                     "obs_date": obs_dt,
@@ -546,7 +546,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
                     "source_product": "VNP14A1",
                     "processing_tier": "SP",
                     "partition_key": (
-                        f"region_id={reg.region_id}/year={obs_dt.year}/month={obs_dt.month}"
+                        f"shard_id={shard.shard_id}/year={obs_dt.year}/month={obs_dt.month}"
                     ),
                     "payload_checksum_sha256": "cm",
                     "raw_blob_uri": None,
@@ -558,21 +558,21 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     silver_repo.write_partitioned_atomic(
         valid_masks,
         "silver_observation_masks",
-        ["region_id", "year", "month"],
+        ["shard_id", "year", "month"],
         SILVER_MASKS_ARROW_SCHEMA,
         "init",
     )
 
-    # Seed Silver weather across regions & months
+    # Seed Silver weather across shards & months
     pwr_rows = []
-    for reg in regions:
-        c_lat, c_lon = reg.bbox.center
+    for shard in shards:
+        c_lat, c_lon = shard.primary_bbox.center
         g_lat = round(c_lat / 0.5) * 0.5
         g_lon = round(c_lon / 0.625) * 0.625
         for obs_dt in [date(2024, 12, 31), date(2025, 1, 1), date(2025, 1, 2)]:
             pwr_rows.append(
                 {
-                    "region_id": reg.region_id,
+                    "shard_id": shard.shard_id,
                     "year": obs_dt.year,
                     "month": obs_dt.month,
                     "merra2_lat": g_lat,
@@ -592,7 +592,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
                     "source_product": "POWER_MERRA2",
                     "processing_tier": "REANALYSIS",
                     "partition_key": (
-                        f"region_id={reg.region_id}/year={obs_dt.year}/month={obs_dt.month}"
+                        f"shard_id={shard.shard_id}/year={obs_dt.year}/month={obs_dt.month}"
                     ),
                     "payload_checksum_sha256": "cp",
                     "raw_blob_uri": None,
@@ -605,7 +605,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     silver_repo.write_partitioned_atomic(
         valid_pwr,
         "silver_meteorology_daily",
-        ["region_id", "year", "month"],
+        ["shard_id", "year", "month"],
         SILVER_WEATHER_ARROW_SCHEMA,
         "init",
     )
@@ -613,17 +613,18 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     # Seed full-year Silver land SCD2 (2024 Feb + Nov intervals, and 2025 Jan)
     land_schema = arrow_schema_to_polars(SILVER_LAND_ARROW_SCHEMA)
     land_rows = []
-    for reg in regions:
-        c_lat, c_lon = reg.bbox.center
-        cell_str = h3.latlng_to_cell(c_lat, c_lon, 7)
+    for shard in shards:
+        c_lat, c_lon = shard.primary_bbox.center
+        cell_str = h3.latlng_to_cell(c_lat, c_lon, 6)
         cell_sk = int(h3.str_to_int(cell_str))
         land_rows.extend(
             [
                 {
                     "h3_cell_sk": cell_sk,
-                    "h3_index_res7": cell_str,
-                    "region_id": reg.region_id,
+                    "h3_index": cell_str,
+                    "shard_id": shard.shard_id,
                     "year": 2024,
+                    "lc_source_year": 2024,
                     "valid_from_date": date(2024, 2, 1),
                     "valid_to_date": date(2024, 11, 1),
                     "lc_type1_igbp_code": 9,
@@ -640,9 +641,10 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
                 },
                 {
                     "h3_cell_sk": cell_sk,
-                    "h3_index_res7": cell_str,
-                    "region_id": reg.region_id,
+                    "h3_index": cell_str,
+                    "shard_id": shard.shard_id,
                     "year": 2024,
+                    "lc_source_year": 2024,
                     "valid_from_date": date(2024, 11, 1),
                     "valid_to_date": SENTINEL_END_DATE,
                     "lc_type1_igbp_code": 9,
@@ -659,9 +661,10 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
                 },
                 {
                     "h3_cell_sk": cell_sk,
-                    "h3_index_res7": cell_str,
-                    "region_id": reg.region_id,
+                    "h3_index": cell_str,
+                    "shard_id": shard.shard_id,
                     "year": 2025,
+                    "lc_source_year": 2025,
                     "valid_from_date": date(2025, 1, 1),
                     "valid_to_date": SENTINEL_END_DATE,
                     "lc_type1_igbp_code": 8,
@@ -681,15 +684,15 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     silver_repo.write_partitioned_atomic(
         pl.DataFrame(land_rows, schema=land_schema).lazy(),
         "silver_land_context",
-        ["region_id", "year"],
+        ["shard_id", "year"],
         SILVER_LAND_ARROW_SCHEMA,
         "init",
     )
 
     gold_dims = GoldDimensionBuilderUseCase(silver_repo, gold_repo)
-    gold_dims.seed_conformed_dimensions(regions, sensors, 2024, 2025, "seed-1")
+    gold_dims.seed_conformed_dimensions(shards, sensors, 2024, 2025, "seed-1")
     # Deliberately repeat seeding to guarantee idempotent single-copy sentinels across runs
-    gold_dims.seed_conformed_dimensions(regions, sensors, 2024, 2025, "seed-2")
+    gold_dims.seed_conformed_dimensions(shards, sensors, 2024, 2025, "seed-2")
 
     gold_harm = GoldHarmonizationUseCase(
         silver_repo=silver_repo,
@@ -703,11 +706,11 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     )
 
     sp_cutoffs_phase1 = {"MODIS": date(2024, 12, 31), "VIIRS": date(2024, 12, 31)}
-    for reg in regions:
+    for shard in shards:
         for yr, mo in [(2024, 12), (2025, 1)]:
-            gold_dims.build_partition_dimensions(reg.region_id, yr, mo, "build-1")
+            gold_dims.build_partition_dimensions(shard.shard_id, yr, mo, "build-1")
             gold_harm.build_partition(
-                reg.region_id, yr, mo, sp_cutoffs_phase1, date(2025, 1, 3), "build-1"
+                shard.shard_id, yr, mo, sp_cutoffs_phase1, date(2025, 1, 3), "build-1"
             )
 
     _assert_all_gold_contracts(gold_repo)
@@ -716,7 +719,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     veg_2024 = (
         gold_repo.scan(
             "dim_vegetation_land",
-            filters=(pl.col("region_id") == "reg_north") & (pl.col("year") == 2024),
+            filters=(pl.col("shard_id") == "shard_north") & (pl.col("year") == 2024),
             expected_arrow_schema=GOLD_DIM_VEGETATION_LAND_ARROW_SCHEMA,
         )
         .sort("valid_from_date")
@@ -728,7 +731,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     det_north = (
         gold_repo.scan(
             "fact_fire_detections",
-            filters=pl.col("region_id") == "reg_north",
+            filters=pl.col("shard_id") == "shard_north",
             expected_arrow_schema=GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA,
         )
         .select(["year", "fire_event_key"])
@@ -746,7 +749,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     events_north = (
         gold_repo.scan(
             "dim_fire_event",
-            filters=pl.col("region_id") == "reg_north",
+            filters=pl.col("shard_id") == "shard_north",
             expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
         )
         .select(
@@ -760,11 +763,11 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     assert events_north["observed_by_modis"].item() is True
     assert events_north["observed_by_viirs"].item() is True
 
-    # Confirm r_south initially has the NRT-only event in 2025
+    # Confirm s_south initially has the NRT-only event in 2025
     assert (
         gold_repo.scan(
             "dim_fire_event",
-            filters=pl.col("region_id") == "reg_south",
+            filters=pl.col("shard_id") == "shard_south",
             expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
         )
         .collect()
@@ -779,15 +782,15 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
         {"MODIS_SP": date(2025, 1, 5), "VIIRS_NOAA20_SP": date(2025, 1, 5)}
     )
     watermarks = WatermarkService(checkpoints, avail, sp_safety_lag_days=2)
-    for reg in regions:
+    for shard in shards:
         for fam in (SensorFamily.MODIS, SensorFamily.VIIRS):
-            watermarks.advance_watermark(fam, reg.region_id, sp_finalized=date(2024, 12, 31))
+            watermarks.advance_watermark(fam, shard.shard_id, sp_finalized=date(2024, 12, 31))
 
     extractors: dict[SourceAPI, DataExtractorPort] = {
-        SourceAPI.FIRMS: _BackfillExtractor(SourceAPI.FIRMS, regions),
-        SourceAPI.POWER: _BackfillExtractor(SourceAPI.POWER, regions),
-        SourceAPI.ORNL_MODIS: _BackfillExtractor(SourceAPI.ORNL_MODIS, regions),
-        SourceAPI.CMR_LPDAAC: _BackfillExtractor(SourceAPI.CMR_LPDAAC, regions),
+        SourceAPI.FIRMS: _BackfillExtractor(SourceAPI.FIRMS, shards),
+        SourceAPI.POWER: _BackfillExtractor(SourceAPI.POWER, shards),
+        SourceAPI.ORNL_MODIS: _BackfillExtractor(SourceAPI.ORNL_MODIS, shards),
+        SourceAPI.CMR_LPDAAC: _BackfillExtractor(SourceAPI.CMR_LPDAAC, shards),
     }
     planner = PartitionPlanner(_BackfillTileResolver(), merra2_lag_days=1)
     async with AsyncDispatcher(checkpoints, logger, metrics, max_concurrency=4) as dispatcher:
@@ -800,7 +803,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
             dispatcher=dispatcher,
             logger=logger,
             metrics=metrics,
-            regions=regions,
+            shards=shards,
             sensors=sensors,
         )
         silver_uc = SilverCleaningUseCase(
@@ -815,7 +818,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
             },
             logger=logger,
             metrics=metrics,
-            regions=regions,
+            shards=shards,
         )
         reconciler = SpBackfillReconcilerUseCase(
             watermark_service=watermarks,
@@ -824,7 +827,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
             silver_cleaning=silver_uc,
             gold_dimensions=gold_dims,
             gold_harmonization=gold_harm,
-            regions=regions,
+            shards=shards,
             sensors=sensors,
             logger=logger,
             metrics=metrics,
@@ -834,7 +837,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
         )
         assert rec_summary.units_succeeded == 2
 
-    # 1. Stale NRT detections for 2025-01 in BOTH regions must be cleanly retired (0 rows)
+    # 1. Stale NRT detections for 2025-01 in BOTH shards must be cleanly retired (0 rows)
     det_2025 = gold_repo.scan(
         "fact_fire_detections",
         filters=pl.col("year") == 2025,
@@ -842,19 +845,19 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     ).collect()
     assert det_2025.height == 0
 
-    # 2. Ghost NRT-only event in r_south must be completely retired from dim_fire_event!
+    # 2. Ghost NRT-only event in s_south must be completely retired from dim_fire_event!
     south_events = gold_repo.scan(
         "dim_fire_event",
-        filters=pl.col("region_id") == "reg_south",
+        filters=pl.col("shard_id") == "shard_south",
         expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
     ).collect()
     assert south_events.height == 0
 
-    # 3. r_north cross-year event shrinks cleanly back to its 2 surviving 2024-12 detections
+    # 3. s_north cross-year event shrinks cleanly back to its 2 surviving 2024-12 detections
     north_events_after = (
         gold_repo.scan(
             "dim_fire_event",
-            filters=pl.col("region_id") == "reg_north",
+            filters=pl.col("shard_id") == "shard_north",
             expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
         )
         .select(["fire_event_key", "detection_count"])
@@ -865,7 +868,7 @@ async def test_gold_star_snowflake_multi_region_cross_year_and_zero_row_sp_backf
     # 4. Global sentinel row survives untouched & all 8 PKs + all 7/5 fact FKs remain 100% valid
     sentinel_events = gold_repo.scan(
         "dim_fire_event",
-        filters=pl.col("region_id") == SENTINEL_REGION_ID,
+        filters=pl.col("shard_id") == SENTINEL_SHARD_ID,
         expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
     ).collect()
     assert sentinel_events.height == 1
@@ -878,14 +881,14 @@ class _SubMonthBackfillExtractor(DataExtractorPort):
     def __init__(
         self,
         api: SourceAPI,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         lat_a: float,
         lon_a: float,
         lat_b: float,
         lon_b: float,
     ) -> None:
         self._api = api
-        self._region = region
+        self._shard = shard
         self._lat_a = lat_a
         self._lon_a = lon_a
         self._lat_b = lat_b
@@ -897,16 +900,14 @@ class _SubMonthBackfillExtractor(DataExtractorPort):
 
     async def extract_partition(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         window: DateWindow,
         tile: SpatialTile | None,
         product: str,
         tier: ProcessingTier,
         run_id: str,
     ) -> tuple[pl.LazyFrame, IngestionAudit]:
-        part_key = (
-            f"region_id={region.region_id}/year={window.start.year}/month={window.start.month}"
-        )
+        part_key = f"shard_id={shard.shard_id}/year={window.start.year}/month={window.start.month}"
         now = datetime(2025, 1, 14, 12, 0, tzinfo=UTC)
         if self._api == SourceAPI.FIRMS:
             schema = arrow_schema_to_polars(BRONZE_FIRMS_ARROW_SCHEMA)
@@ -915,7 +916,7 @@ class _SubMonthBackfillExtractor(DataExtractorPort):
                 if "MODIS" in product:
                     rows.append(
                         _firms_bronze_row(
-                            region,
+                            shard,
                             self._lat_b,
                             self._lon_b,
                             date(2025, 1, 9),
@@ -929,7 +930,7 @@ class _SubMonthBackfillExtractor(DataExtractorPort):
                 else:
                     rows.append(
                         _firms_bronze_row(
-                            region,
+                            shard,
                             self._lat_a,
                             self._lon_a,
                             date(2025, 1, 9),
@@ -953,7 +954,7 @@ class _SubMonthBackfillExtractor(DataExtractorPort):
             g_lon = round(self._lon_a / 0.625) * 0.625
             rows = [
                 {
-                    "region_id": region.region_id,
+                    "shard_id": shard.shard_id,
                     "year": window.start.year,
                     "month": window.start.month,
                     "merra2_lat": g_lat,
@@ -988,7 +989,7 @@ class _SubMonthBackfillExtractor(DataExtractorPort):
         sensor_code = "MODIS_TERRA" if self._api == SourceAPI.ORNL_MODIS else "VIIRS_NOAA20"
         rows = [
             {
-                "region_id": region.region_id,
+                "shard_id": shard.shard_id,
                 "year": window.start.year,
                 "month": window.start.month,
                 "obs_date": date(2025, 1, 9),
@@ -1019,7 +1020,7 @@ class _SubMonthBackfillExtractor(DataExtractorPort):
 async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell_asof(
     lakehouse_dirs: dict[str, Path],
 ) -> None:
-    reg = _contract_regions()[0]
+    shard = _contract_shards()[0]
     sensors = [
         SensorSpec(
             sensor_code="MODIS_TERRA",
@@ -1056,14 +1057,14 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
         ),
     ]
 
-    lat_a, lon_a = reg.bbox.center
-    lat_b, lon_b = lat_a + 0.04, lon_a + 0.04
-    cell_a = h3.latlng_to_cell(lat_a, lon_a, 7)
-    cell_b = h3.latlng_to_cell(lat_b, lon_b, 7)
+    lat_a, lon_a = shard.primary_bbox.center
+    lat_b, lon_b = lat_a + 0.06, lon_a + 0.06
+    cell_a = h3.latlng_to_cell(lat_a, lon_a, 6)
+    cell_b = h3.latlng_to_cell(lat_b, lon_b, 6)
     assert cell_a != cell_b
     sk_a, sk_b = int(h3.str_to_int(cell_a)), int(h3.str_to_int(cell_b))
     now = datetime(2025, 1, 18, 12, 0, tzinfo=UTC)
-    part_key = f"region_id={reg.region_id}/year=2025/month=1"
+    part_key = f"shard_id={shard.shard_id}/year=2025/month=1"
 
     bronze_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["bronze"])
     silver_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["silver"])
@@ -1074,10 +1075,18 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
     # Seed Bronze FIRMS across 3 slices: 01-03 (SP), 01-08 (NRT to backfill), 01-16 (trailing NRT)
     bronze_firms = [
         _firms_bronze_row(
-            reg, lat_a, lon_a, date(2025, 1, 3), "1600", "NOAA-20", "VIIRS", ProcessingTier.SP, 40.0
+            shard,
+            lat_a,
+            lon_a,
+            date(2025, 1, 3),
+            "1600",
+            "NOAA-20",
+            "VIIRS",
+            ProcessingTier.SP,
+            40.0,
         ),
         _firms_bronze_row(
-            reg,
+            shard,
             lat_a,
             lon_a,
             date(2025, 1, 8),
@@ -1088,10 +1097,18 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
             35.0,
         ),
         _firms_bronze_row(
-            reg, lat_b, lon_b, date(2025, 1, 8), "1330", "Terra", "MODIS", ProcessingTier.NRT, 52.0
+            shard,
+            lat_b,
+            lon_b,
+            date(2025, 1, 8),
+            "1330",
+            "Terra",
+            "MODIS",
+            ProcessingTier.NRT,
+            52.0,
         ),
         _firms_bronze_row(
-            reg,
+            shard,
             lat_b,
             lon_b,
             date(2025, 1, 16),
@@ -1105,7 +1122,7 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
     bronze_repo.write_partitioned_atomic(
         pl.DataFrame(bronze_firms, schema=arrow_schema_to_polars(BRONZE_FIRMS_ARROW_SCHEMA)).lazy(),
         "bronze_firms_hotspots",
-        ["region_id", "year", "month"],
+        ["shard_id", "year", "month"],
         BRONZE_FIRMS_ARROW_SCHEMA,
         "seed-sm",
     )
@@ -1115,7 +1132,7 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
     g_lon = round(lon_a / 0.625) * 0.625
     pwr_rows = [
         {
-            "region_id": reg.region_id,
+            "shard_id": shard.shard_id,
             "year": 2025,
             "month": 1,
             "merra2_lat": g_lat,
@@ -1143,7 +1160,7 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
     bronze_repo.write_partitioned_atomic(
         pl.DataFrame(pwr_rows, schema=arrow_schema_to_polars(BRONZE_POWER_ARROW_SCHEMA)).lazy(),
         "bronze_power_daily",
-        ["region_id", "year", "month"],
+        ["shard_id", "year", "month"],
         BRONZE_POWER_ARROW_SCHEMA,
         "seed-sm",
     )
@@ -1154,7 +1171,7 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
     ]:
         m_rows = [
             {
-                "region_id": reg.region_id,
+                "shard_id": shard.shard_id,
                 "year": 2025,
                 "month": 1,
                 "obs_date": dt,
@@ -1181,7 +1198,7 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
                 m_rows, schema=arrow_schema_to_polars(BRONZE_MASK_PIXELS_ARROW_SCHEMA)
             ).lazy(),
             ds_name,
-            ["region_id", "year", "month"],
+            ["shard_id", "year", "month"],
             BRONZE_MASK_PIXELS_ARROW_SCHEMA,
             "seed-sm",
         )
@@ -1190,9 +1207,10 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
     land_rows = [
         {
             "h3_cell_sk": sk_a,
-            "h3_index_res7": cell_a,
-            "region_id": reg.region_id,
+            "h3_index": cell_a,
+            "shard_id": shard.shard_id,
             "year": 2025,
+            "lc_source_year": 2025,
             "valid_from_date": date(2025, 1, 1),
             "valid_to_date": SENTINEL_END_DATE,
             "lc_type1_igbp_code": 9,
@@ -1209,9 +1227,10 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
         },
         {
             "h3_cell_sk": sk_b,
-            "h3_index_res7": cell_b,
-            "region_id": reg.region_id,
+            "h3_index": cell_b,
+            "shard_id": shard.shard_id,
             "year": 2025,
+            "lc_source_year": 2025,
             "valid_from_date": date(2025, 1, 1),
             "valid_to_date": date(2025, 1, 10),
             "lc_type1_igbp_code": 8,
@@ -1228,9 +1247,10 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
         },
         {
             "h3_cell_sk": sk_b,
-            "h3_index_res7": cell_b,
-            "region_id": reg.region_id,
+            "h3_index": cell_b,
+            "shard_id": shard.shard_id,
             "year": 2025,
+            "lc_source_year": 2025,
             "valid_from_date": date(2025, 1, 10),
             "valid_to_date": SENTINEL_END_DATE,
             "lc_type1_igbp_code": 8,
@@ -1249,7 +1269,7 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
     silver_repo.write_partitioned_atomic(
         pl.DataFrame(land_rows, schema=arrow_schema_to_polars(SILVER_LAND_ARROW_SCHEMA)).lazy(),
         "silver_land_context",
-        ["region_id", "year"],
+        ["shard_id", "year"],
         SILVER_LAND_ARROW_SCHEMA,
         "seed-sm",
     )
@@ -1268,7 +1288,7 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
         },
         logger=logger,
         metrics=metrics,
-        regions=[reg],
+        shards=[shard],
     )
     gold_dims = GoldDimensionBuilderUseCase(silver_repo, gold_repo)
     gold_harm = GoldHarmonizationUseCase(
@@ -1286,15 +1306,15 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
         CleanRequest(
             start_date=date(2025, 1, 1),
             end_date=date(2025, 1, 20),
-            region_ids=(reg.region_id,),
+            shard_ids=(shard.shard_id,),
             datasets=("firms", "masks", "weather"),
             run_id="init-clean",
         )
     )
-    gold_dims.seed_conformed_dimensions([reg], sensors, 2025, 2025, "init-seed")
-    gold_dims.build_partition_dimensions(reg.region_id, 2025, 1, "init-dims")
+    gold_dims.seed_conformed_dimensions([shard], sensors, 2025, 2025, "init-seed")
+    gold_dims.build_partition_dimensions(shard.shard_id, 2025, 1, "init-dims")
     gold_harm.build_partition(
-        reg.region_id,
+        shard.shard_id,
         2025,
         1,
         {"MODIS": date(2025, 1, 5), "VIIRS": date(2025, 1, 5)},
@@ -1350,21 +1370,21 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
     watermarks = WatermarkService(checkpoints, avail, sp_safety_lag_days=2)
     for fam in (SensorFamily.MODIS, SensorFamily.VIIRS):
         watermarks.advance_watermark(
-            fam, reg.region_id, sp_finalized=date(2025, 1, 5), nrt_end=date(2025, 1, 20)
+            fam, shard.shard_id, sp_finalized=date(2025, 1, 5), nrt_end=date(2025, 1, 20)
         )
 
     extractors: dict[SourceAPI, DataExtractorPort] = {
         SourceAPI.FIRMS: _SubMonthBackfillExtractor(
-            SourceAPI.FIRMS, reg, lat_a, lon_a, lat_b, lon_b
+            SourceAPI.FIRMS, shard, lat_a, lon_a, lat_b, lon_b
         ),
         SourceAPI.POWER: _SubMonthBackfillExtractor(
-            SourceAPI.POWER, reg, lat_a, lon_a, lat_b, lon_b
+            SourceAPI.POWER, shard, lat_a, lon_a, lat_b, lon_b
         ),
         SourceAPI.ORNL_MODIS: _SubMonthBackfillExtractor(
-            SourceAPI.ORNL_MODIS, reg, lat_a, lon_a, lat_b, lon_b
+            SourceAPI.ORNL_MODIS, shard, lat_a, lon_a, lat_b, lon_b
         ),
         SourceAPI.CMR_LPDAAC: _SubMonthBackfillExtractor(
-            SourceAPI.CMR_LPDAAC, reg, lat_a, lon_a, lat_b, lon_b
+            SourceAPI.CMR_LPDAAC, shard, lat_a, lon_a, lat_b, lon_b
         ),
     }
     planner = PartitionPlanner(_BackfillTileResolver(), merra2_lag_days=1)
@@ -1378,7 +1398,7 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
             dispatcher=dispatcher,
             logger=logger,
             metrics=metrics,
-            regions=[reg],
+            shards=[shard],
             sensors=sensors,
         )
         reconciler = SpBackfillReconcilerUseCase(
@@ -1388,13 +1408,13 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
             silver_cleaning=silver_uc,
             gold_dimensions=gold_dims,
             gold_harmonization=gold_harm,
-            regions=[reg],
+            shards=[shard],
             sensors=sensors,
             logger=logger,
             metrics=metrics,
         )
         rec = await reconciler.reconcile(
-            ReconcileSPRequest(region_ids=(reg.region_id,), as_of_date=None, run_id="sm-bf-run")
+            ReconcileSPRequest(shard_ids=(shard.shard_id,), as_of_date=None, run_id="sm-bf-run")
         )
         assert rec.units_succeeded == 1
         assert rec.units_failed == 0
@@ -1457,7 +1477,7 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
     assert fires_by_date[20250116] == 1
 
     # Neither Bronze nor Gold month manifest may finalize early while trailing NRT remains
-    jan_scope = PartitionScope(reg.region_id, 2025, 1)
+    jan_scope = ShardScope(shard.shard_id, 2025, 1)
     assert not checkpoints.is_partition_finalized("bronze", "bronze_firms_hotspots", jan_scope)
     assert not checkpoints.is_partition_finalized("gold", "fact_fire_detections", jan_scope)
 
@@ -1465,7 +1485,7 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
 
     # Verify out-of-epoch detection falls back cleanly to sentinel sensor_key (-1)
     pre_epoch_row = _firms_bronze_row(
-        reg, lat_a, lon_a, date(1999, 1, 1), "1400", "Terra", "MODIS", ProcessingTier.SP, 25.0
+        shard, lat_a, lon_a, date(1999, 1, 1), "1400", "Terra", "MODIS", ProcessingTier.SP, 25.0
     )
     pre_silver, _ = SilverFirmsTransformer().transform(
         pl.DataFrame(
@@ -1476,12 +1496,12 @@ async def test_gold_submonth_sp_backfill_preserves_siblings_and_multi_epoch_cell
     silver_repo.write_partitioned_atomic(
         pre_silver,
         "silver_firms_detections",
-        ["region_id", "year", "month"],
+        ["shard_id", "year", "month"],
         SILVER_FIRMS_ARROW_SCHEMA,
         "pre-ep",
     )
     gold_harm.build_partition(
-        reg.region_id,
+        shard.shard_id,
         1999,
         1,
         {"MODIS": date(1999, 1, 31)},

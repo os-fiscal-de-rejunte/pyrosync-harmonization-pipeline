@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import cast
 
 import h3
 import polars as pl
 import polars_h3 as plh3
 
+from pyrosync.domain.models.entities import AoiPresetSpec, SpatialShardSpec
 from pyrosync.domain.models.value_objects import GeoSpan
+from pyrosync.domain.policies.spatial_poly import geojson_or_bbox_to_h3_poly
 
 
 def resolve_shard_id_expr(lat_col: str, lon_col: str, shard_res: int = 1) -> pl.Expr:
@@ -60,3 +63,53 @@ def boundary_geo_span_from_h3(shard_id: str) -> GeoSpan:
         return GeoSpan(west=-180.0, south=south, east=180.0, north=north)
 
     return GeoSpan(west=west, south=min(lats), east=east, north=max(lats))
+
+
+def preset_covering_shard_ids(
+    preset: AoiPresetSpec,
+    shard_resolution: int = 1,
+) -> tuple[str, ...]:
+    """Resolves sorted H3 shard IDs intersecting an AOI preset (including sub-shard boxes)."""
+    cells: set[str] = set()
+    poly = geojson_or_bbox_to_h3_poly(preset.bbox, preset.geojson_polygon)
+    cells.update(str(c) for c in h3.polygon_to_cells(poly, shard_resolution))
+
+    # Sub-shard bboxes (e.g. 4 deg boxes at Res-1) may contain zero Res-1 centroids; sample grid.
+    bbox = preset.bbox
+    steps = 5
+    for i in range(steps):
+        lat = bbox.south + (bbox.north - bbox.south) * (i / (steps - 1))
+        for j in range(steps):
+            lon = bbox.west + (bbox.east - bbox.west) * (j / (steps - 1))
+            cells.add(str(h3.latlng_to_cell(lat, lon, shard_resolution)))
+    return tuple(sorted(cells))
+
+
+def shards_from_aoi_presets(
+    presets: Sequence[AoiPresetSpec],
+    shard_resolution: int = 1,
+) -> tuple[SpatialShardSpec, ...]:
+    """Derives unique SpatialShardSpec entries from configured AOI query presets."""
+    seen_ids: set[str] = set()
+    specs: list[SpatialShardSpec] = []
+    for preset in presets:
+        for shard_id in preset_covering_shard_ids(preset, shard_resolution=shard_resolution):
+            if shard_id in seen_ids:
+                continue
+            seen_ids.add(shard_id)
+            center_lat, center_lon = h3.cell_to_latlng(shard_id)
+            neighbors = tuple(sorted(n for n in shard_halo_ids(shard_id, k=1) if n != shard_id))
+            specs.append(
+                SpatialShardSpec(
+                    shard_id=shard_id,
+                    shard_resolution=shard_resolution,
+                    center_lat=float(center_lat),
+                    center_lon=float(center_lon),
+                    span=boundary_geo_span_from_h3(shard_id),
+                    neighbor_shard_ids=neighbors,
+                    intersecting_tile_ids=(),
+                    is_land_bearing=True,
+                    is_polar_ice=abs(float(center_lat)) >= 70.0,
+                )
+            )
+    return tuple(specs)

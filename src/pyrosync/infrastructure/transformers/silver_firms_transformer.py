@@ -23,7 +23,7 @@ from pyrosync.domain.policies.pixel_geometry import (
 from pyrosync.domain.ports.transformers import SilverTransformerPort
 
 _REQUIRED_BRONZE_FIRMS_COLS: tuple[str, ...] = (
-    "region_id",
+    "shard_id",
     "latitude",
     "longitude",
     "bright_mir_raw_k",
@@ -48,9 +48,10 @@ _REQUIRED_BRONZE_FIRMS_COLS: tuple[str, ...] = (
 class SilverFirmsTransformer(SilverTransformerPort):
     """Transforms Bronze FIRMS MODIS/VIIRS LazyFrames into Silver Parquet contract."""
 
-    def __init__(self, h3_res: int = 7, sub_h3_res: int = 8) -> None:
+    def __init__(self, h3_res: int = 7, sub_h3_res: int = 8, grid_resolution: int = 6) -> None:
         self._h3_res = h3_res
         self._sub_h3_res = sub_h3_res
+        self._grid_res = grid_resolution
 
     def transform(self, bronze_lf: pl.LazyFrame, run_id: str) -> tuple[pl.LazyFrame, pl.LazyFrame]:
         schema = bronze_lf.collect_schema()
@@ -211,7 +212,7 @@ class SilverFirmsTransformer(SilverTransformerPort):
                     "est_scan_angle_deg"
                 ),
                 plh3.latlng_to_cell(
-                    "_h3_lat", "_h3_lon", self._h3_res, return_dtype=pl.UInt64
+                    "_h3_lat", "_h3_lon", self._grid_res, return_dtype=pl.UInt64
                 ).alias("h3_cell_sk"),
                 plh3.latlng_to_cell("_h3_lat", "_h3_lon", self._h3_res, return_dtype=pl.Utf8).alias(
                     "h3_index_res7"

@@ -13,7 +13,7 @@ from typing import Any, Literal
 import polars as pl
 
 from pyrosync.domain.contracts.arrow_schemas import BRONZE_MASK_PIXELS_ARROW_SCHEMA
-from pyrosync.domain.models.entities import GranuleRef, RegionSpec
+from pyrosync.domain.models.entities import GranuleRef, SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SourceAPI
 from pyrosync.domain.models.value_objects import (
     BoundingBox,
@@ -166,19 +166,19 @@ class CmrLpDaacExtractor(DataExtractorPort):
 
     async def extract_partition(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         window: DateWindow,
         tile: SpatialTile | None,
         product: str,
         tier: ProcessingTier,
         run_id: str,
     ) -> tuple[pl.LazyFrame, IngestionAudit]:
-        bbox = tile.bbox if tile is not None else region.bbox
+        bbox = tile.bbox if tile is not None else shard.primary_bbox
         partition_key = (
-            f"region_id={region.region_id}/year={window.start.year}/month={window.start.month}"
+            f"shard_id={shard.shard_id}/year={window.start.year}/month={window.start.month}"
         )
         empty_audit = IngestionAudit(
-            ingestion_id=f"cmr-{region.region_id}-{product}-{window.start:%Y%m%d}-{run_id}",
+            ingestion_id=f"cmr-{shard.shard_id}-{product}-{window.start:%Y%m%d}-{run_id}",
             ingested_at_utc=datetime.now(UTC),
             source_api=SourceAPI.CMR_LPDAAC,
             source_endpoint="/search/granules.json",
@@ -216,7 +216,7 @@ class CmrLpDaacExtractor(DataExtractorPort):
                         granule.download_url, local_tmp, tokens=1.0
                     )
                     rel_key = (
-                        f"cmr/{region.region_id}/{product}/{granule.time_start:%Y%m%d}/"
+                        f"cmr/{shard.shard_id}/{product}/{granule.time_start:%Y%m%d}/"
                         f"{safe_gid}{ext}"
                     )
                     blob_uri, stored_sha = self._raw_blob_store.put_file(rel_key, local_tmp)
@@ -235,7 +235,7 @@ class CmrLpDaacExtractor(DataExtractorPort):
                         self._executor,
                         self._decoder.decode_file,
                         local_tmp,
-                        region,
+                        shard,
                         product,
                         last_audit,
                     )
@@ -262,11 +262,11 @@ class CmrLpDaacExtractor(DataExtractorPort):
                         geo_g.download_url, geo_tmp, tokens=1.0
                     )
                     fire_key = (
-                        f"cmr/{region.region_id}/{product}/{fire_g.time_start:%Y%m%d}/"
+                        f"cmr/{shard.shard_id}/{product}/{fire_g.time_start:%Y%m%d}/"
                         f"{safe_fire_id}{fire_ext}"
                     )
                     geo_key = (
-                        f"cmr/{region.region_id}/{geo_product}/{geo_g.time_start:%Y%m%d}/"
+                        f"cmr/{shard.shard_id}/{geo_product}/{geo_g.time_start:%Y%m%d}/"
                         f"{safe_geo_id}{geo_ext}"
                     )
                     blob_uri, stored_sha = self._raw_blob_store.put_file(fire_key, fire_tmp)
@@ -287,7 +287,7 @@ class CmrLpDaacExtractor(DataExtractorPort):
                         self._decoder.decode_swath_pair,
                         fire_tmp,
                         geo_tmp,
-                        region,
+                        shard,
                         product,
                         last_audit,
                     )

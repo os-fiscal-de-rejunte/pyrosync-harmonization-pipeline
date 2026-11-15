@@ -15,11 +15,11 @@ def _validate_date_range(start_date: date, end_date: date) -> None:
 
 @dataclass(frozen=True, slots=True)
 class IngestRequest:
-    """Request parameters for Bronze ingestion across configured regions and NASA APIs."""
+    """Request parameters for Bronze ingestion across configured shards and NASA APIs."""
 
     start_date: date
     end_date: date
-    region_ids: tuple[str, ...] = ()
+    shard_ids: tuple[str, ...] = ()
     source_apis: tuple[SourceAPI, ...] = ()
     include_static: bool = True
     force_reingest_sp: bool = False
@@ -35,7 +35,7 @@ class CleanRequest:
 
     start_date: date
     end_date: date
-    region_ids: tuple[str, ...] = ()
+    shard_ids: tuple[str, ...] = ()
     datasets: tuple[str, ...] = ()
     run_id: str | None = None
 
@@ -49,7 +49,7 @@ class HarmonizeRequest:
 
     start_date: date
     end_date: date
-    region_ids: tuple[str, ...] = ()
+    shard_ids: tuple[str, ...] = ()
     effective_cutoff_date: date | None = None
     run_id: str | None = None
 
@@ -61,7 +61,7 @@ class HarmonizeRequest:
 class ReconcileSPRequest:
     """Request parameters for incremental SP-over-NRT backfill reconciliation."""
 
-    region_ids: tuple[str, ...] = ()
+    shard_ids: tuple[str, ...] = ()
     lookback_days: int = 120
     as_of_date: date | None = None
     run_id: str | None = None
@@ -77,7 +77,7 @@ class RunPipelineRequest:
 
     start_date: date
     end_date: date
-    region_ids: tuple[str, ...] = ()
+    shard_ids: tuple[str, ...] = ()
     source_apis: tuple[SourceAPI, ...] = ()
     include_static: bool = True
     fail_fast: bool = False

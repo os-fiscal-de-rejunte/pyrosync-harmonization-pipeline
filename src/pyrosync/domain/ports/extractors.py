@@ -7,7 +7,7 @@ from datetime import date
 
 import polars as pl
 
-from pyrosync.domain.models.entities import GlobalWorkUnit, RegionSpec
+from pyrosync.domain.models.entities import GlobalWorkUnit, SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SourceAPI
 from pyrosync.domain.models.value_objects import DateWindow, IngestionAudit, SpatialTile
 
@@ -23,7 +23,7 @@ class DataExtractorPort(ABC):
     @abstractmethod
     async def extract_partition(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         window: DateWindow,
         tile: SpatialTile | None,
         product: str,

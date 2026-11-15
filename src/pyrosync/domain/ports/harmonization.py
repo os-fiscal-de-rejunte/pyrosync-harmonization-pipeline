@@ -29,7 +29,7 @@ class FireEventClusteringStrategyPort(ABC):
         self,
         detections_lf: pl.LazyFrame,
         halo_lf: pl.LazyFrame,
-        region_id: str,
+        shard_id: str,
         year: int,
         month: int,
         prior_committed_events_lf: pl.LazyFrame | None = None,
@@ -61,7 +61,7 @@ class GoldMartBuilderPort(ABC):
     @abstractmethod
     def build_partition(
         self,
-        region_id: str,
+        shard_id: str,
         year: int,
         month: int,
         sp_cutoffs: dict[str, date],

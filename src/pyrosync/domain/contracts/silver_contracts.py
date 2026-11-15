@@ -9,7 +9,7 @@ from pandera.typing import polars as pat
 
 class SilverFirmsContract(pa_pl.DataFrameModel):
     detection_nk: pat.Series[pl.UInt64]
-    region_id: pat.Series[pl.Utf8]
+    shard_id: pat.Series[pl.Utf8]
     acq_date: pat.Series[pl.Date]
     latitude: pat.Series[pl.Float64] = pa_pl.Field(ge=-90.0, le=90.0)
     longitude: pat.Series[pl.Float64] = pa_pl.Field(ge=-180.0, le=180.0)
@@ -22,7 +22,7 @@ class SilverFirmsContract(pa_pl.DataFrameModel):
 
 
 class SilverMasksContract(pa_pl.DataFrameModel):
-    region_id: pat.Series[pl.Utf8]
+    shard_id: pat.Series[pl.Utf8]
     obs_date: pat.Series[pl.Date]
     h3_cell_sk: pat.Series[pl.UInt64]
     sensor_code: pat.Series[pl.Utf8]
@@ -33,7 +33,7 @@ class SilverMasksContract(pa_pl.DataFrameModel):
 
 class SilverWeatherContract(pa_pl.DataFrameModel):
     merra2_cell_key: pat.Series[pl.Int64] = pa_pl.Field(gt=0)
-    region_id: pat.Series[pl.Utf8]
+    shard_id: pat.Series[pl.Utf8]
     obs_date: pat.Series[pl.Date]
     merra2_lat: pat.Series[pl.Float64] = pa_pl.Field(ge=-90.0, le=90.0)
     merra2_lon: pat.Series[pl.Float64] = pa_pl.Field(ge=-180.0, le=180.0)
@@ -41,8 +41,9 @@ class SilverWeatherContract(pa_pl.DataFrameModel):
 
 class SilverLandContract(pa_pl.DataFrameModel):
     h3_cell_sk: pat.Series[pl.UInt64]
-    region_id: pat.Series[pl.Utf8]
+    shard_id: pat.Series[pl.Utf8]
     year: pat.Series[pl.Int16]
+    lc_source_year: pat.Series[pl.Int16]
     valid_from_date: pat.Series[pl.Date]
     valid_to_date: pat.Series[pl.Date]
     lc_type1_igbp_code: pat.Series[pl.Int8]

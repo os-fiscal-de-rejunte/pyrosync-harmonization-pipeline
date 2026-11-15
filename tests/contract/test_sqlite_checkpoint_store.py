@@ -12,7 +12,7 @@ import pytest
 
 from pyrosync.domain.models.entities import PartitionWatermark
 from pyrosync.domain.models.enums import SensorFamily, SourceAPI, WorkUnitStatus
-from pyrosync.domain.models.value_objects import PartitionScope
+from pyrosync.domain.models.value_objects import ShardScope
 from pyrosync.infrastructure.persistence.sqlite_checkpoint_store import SqliteCheckpointStore
 
 
@@ -27,13 +27,13 @@ def test_sqlite_checkpoint_store_wal_and_crud_lifecycles(
     assert str(mode).lower() == "wal"
 
     # Work units lifecycle
-    unit_key = "FIRMS:cerrado_matopiba:2025-09"
+    unit_key = "FIRMS:81817ffffffffff:2025-09"
     assert store.get_work_unit_status(unit_key) is None
     store.upsert_work_unit(
         unit_key,
         SourceAPI.FIRMS,
-        "cerrado_matopiba",
-        "region_id=cerrado_matopiba/year=2025/month=9",
+        "81817ffffffffff",
+        "shard_id=81817ffffffffff/year=2025/month=9",
         WorkUnitStatus.IN_PROGRESS,
         payload_sha256="abc123",
     )
@@ -41,39 +41,39 @@ def test_sqlite_checkpoint_store_wal_and_crud_lifecycles(
     store.upsert_work_unit(
         unit_key,
         SourceAPI.FIRMS,
-        "cerrado_matopiba",
-        "region_id=cerrado_matopiba/year=2025/month=9",
+        "81817ffffffffff",
+        "shard_id=81817ffffffffff/year=2025/month=9",
         WorkUnitStatus.COMPLETED,
         row_count=128,
     )
     assert store.get_work_unit_status(unit_key) == WorkUnitStatus.COMPLETED
 
     # Watermark lifecycle
-    assert store.get_watermark(SensorFamily.MODIS, "cerrado_matopiba") is None
+    assert store.get_watermark(SensorFamily.MODIS, "81817ffffffffff") is None
     wm = PartitionWatermark(
         sensor_family=SensorFamily.MODIS,
-        region_id="cerrado_matopiba",
+        shard_id="81817ffffffffff",
         sp_finalized_watermark=date(2025, 9, 10),
         nrt_watermark=date(2025, 9, 15),
         last_availability_max_sp=date(2025, 9, 12),
         updated_at_utc=datetime(2025, 9, 15, 18, 0, tzinfo=UTC),
     )
     store.upsert_watermark(wm)
-    assert store.get_watermark(SensorFamily.MODIS, "cerrado_matopiba") == wm
+    assert store.get_watermark(SensorFamily.MODIS, "81817ffffffffff") == wm
 
     null_wm = PartitionWatermark(
         sensor_family=SensorFamily.VIIRS,
-        region_id="pantanal_basin",
+        shard_id="81a8cffffffffff",
         sp_finalized_watermark=None,
         nrt_watermark=None,
         last_availability_max_sp=None,
         updated_at_utc=datetime(2025, 9, 15, 19, 0, tzinfo=UTC),
     )
     store.upsert_watermark(null_wm)
-    assert store.get_watermark(SensorFamily.VIIRS, "pantanal_basin") == null_wm
+    assert store.get_watermark(SensorFamily.VIIRS, "81a8cffffffffff") == null_wm
 
     # Partition manifests lifecycle
-    scope = PartitionScope(region_id="cerrado_matopiba", year=2025, month=9)
+    scope = ShardScope(shard_id="81817ffffffffff", year=2025, month=9)
     assert not store.is_partition_finalized("silver", "silver_firms_detections", scope)
     store.record_partition_manifest(
         "silver", "silver_firms_detections", scope, "hash-nrt", 100, is_sp_finalized=False
@@ -115,8 +115,8 @@ def test_sqlite_checkpoint_store_concurrent_begin_immediate_writes(
         store.upsert_work_unit(
             f"unit-{idx}",
             SourceAPI.POWER,
-            "pantanal_basin",
-            f"region_id=pantanal_basin/year=2025/month={(idx % 12) + 1}",
+            "81a8cffffffffff",
+            f"shard_id=81a8cffffffffff/year=2025/month={(idx % 12) + 1}",
             WorkUnitStatus.COMPLETED,
             row_count=idx,
         )
@@ -135,8 +135,8 @@ def test_sqlite_checkpoint_store_write_tx_rollback_on_failure(
     store.upsert_work_unit(
         "unit-committed",
         SourceAPI.FIRMS,
-        "cerrado_matopiba",
-        "region_id=cerrado_matopiba/year=2025/month=9",
+        "81817ffffffffff",
+        "shard_id=81817ffffffffff/year=2025/month=9",
         WorkUnitStatus.COMPLETED,
         row_count=10,
     )
@@ -145,15 +145,15 @@ def test_sqlite_checkpoint_store_write_tx_rollback_on_failure(
         conn.execute(
             """
             INSERT INTO work_units (
-                unit_key, source_api, region_id, partition_key, status,
+                unit_key, source_api, shard_id, partition_key, status,
                 external_job_id, payload_sha256, row_count, error_message, updated_at_utc
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 "unit-rolled-back",
                 "FIRMS",
-                "cerrado_matopiba",
-                "region_id=cerrado_matopiba/year=2025/month=10",
+                "81817ffffffffff",
+                "shard_id=81817ffffffffff/year=2025/month=10",
                 "IN_PROGRESS",
                 None,
                 None,

@@ -15,7 +15,7 @@ from pyrosync.domain.models.value_objects import IngestionAudit
 from pyrosync.infrastructure.decoders._common import (
     attach_audit_and_align,
     empty_bronze_lazyframe,
-    extract_region_id_from_partition_key,
+    extract_shard_id_from_partition_key,
 )
 
 _POWER_SENTINELS = frozenset({-999.0, -99.0})
@@ -54,19 +54,19 @@ def decode_power_regional_geojson(
     payload: bytes | str | dict[str, Any],
     audit: IngestionAudit,
     *,
-    region_id: str | None = None,
+    shard_id: str | None = None,
 ) -> pl.LazyFrame:
     """Decodes NASA POWER /regional FeatureCollection or /point Feature into Bronze LazyFrame."""
     data: dict[str, Any] = json.loads(payload) if isinstance(payload, bytes | str) else payload
-    resolved_region_id = region_id or extract_region_id_from_partition_key(audit.partition_key)
-    if not resolved_region_id:
-        raise PyroSyncError("Unable to resolve region_id for NASA POWER payload")
+    resolved_shard_id = shard_id or extract_shard_id_from_partition_key(audit.partition_key)
+    if not resolved_shard_id:
+        raise PyroSyncError("Unable to resolve shard_id for NASA POWER payload")
 
     features = _extract_features(data)
     if not features:
         return empty_bronze_lazyframe(BRONZE_POWER_ARROW_SCHEMA)
 
-    col_region: list[str] = []
+    col_shard: list[str] = []
     col_year: list[int] = []
     col_month: list[int] = []
     col_lat: list[float] = []
@@ -81,7 +81,7 @@ def decode_power_regional_geojson(
         date_keys = list(next(iter(params.values())).keys()) if params else []
         for date_str in date_keys:
             dt = datetime.strptime(date_str, "%Y%m%d")
-            col_region.append(resolved_region_id)
+            col_shard.append(resolved_shard_id)
             col_year.append(dt.year)
             col_month.append(dt.month)
             col_lat.append(lat)
@@ -95,7 +95,7 @@ def decode_power_regional_geojson(
 
     df = pl.DataFrame(
         {
-            "region_id": pl.Series(col_region, dtype=pl.Utf8),
+            "shard_id": pl.Series(col_shard, dtype=pl.Utf8),
             "year": pl.Series(col_year, dtype=pl.Int16),
             "month": pl.Series(col_month, dtype=pl.Int8),
             "merra2_lat": pl.Series(col_lat, dtype=pl.Float64),

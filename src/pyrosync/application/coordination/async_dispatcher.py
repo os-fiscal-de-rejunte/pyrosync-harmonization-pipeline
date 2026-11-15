@@ -88,7 +88,7 @@ class AsyncDispatcher:
                 self._metrics.increment(
                     "work_unit.skipped",
                     source_api=unit.source_api.value,
-                    region_id=unit.region_id,
+                    shard_id=unit.shard_id,
                 )
                 outcomes[idx] = DispatchItemResult(unit=unit, skipped=True)
                 return
@@ -97,7 +97,7 @@ class AsyncDispatcher:
                 self._checkpoints.upsert_work_unit(
                     unit.unit_key,
                     unit.source_api,
-                    unit.region_id,
+                    unit.shard_id,
                     unit.partition_key,
                     WorkUnitStatus.IN_PROGRESS,
                 )
@@ -109,7 +109,7 @@ class AsyncDispatcher:
                     self._checkpoints.upsert_work_unit(
                         unit.unit_key,
                         unit.source_api,
-                        unit.region_id,
+                        unit.shard_id,
                         unit.partition_key,
                         WorkUnitStatus.FAILED,
                         error_message=str(exc),
@@ -117,7 +117,7 @@ class AsyncDispatcher:
                     self._metrics.increment(
                         "work_unit.failed",
                         source_api=unit.source_api.value,
-                        region_id=unit.region_id,
+                        shard_id=unit.shard_id,
                     )
                     self._metrics.observe(
                         "work_unit.duration_ms",
@@ -128,7 +128,7 @@ class AsyncDispatcher:
                         "work_unit_failed",
                         unit_key=unit.unit_key,
                         source_api=unit.source_api.value,
-                        region_id=unit.region_id,
+                        shard_id=unit.shard_id,
                         error=str(exc),
                     )
                     if fail_fast:
@@ -140,14 +140,14 @@ class AsyncDispatcher:
                 self._checkpoints.upsert_work_unit(
                     unit.unit_key,
                     unit.source_api,
-                    unit.region_id,
+                    unit.shard_id,
                     unit.partition_key,
                     WorkUnitStatus.COMPLETED,
                 )
                 self._metrics.increment(
                     "work_unit.completed",
                     source_api=unit.source_api.value,
-                    region_id=unit.region_id,
+                    shard_id=unit.shard_id,
                 )
                 self._metrics.observe(
                     "work_unit.duration_ms",

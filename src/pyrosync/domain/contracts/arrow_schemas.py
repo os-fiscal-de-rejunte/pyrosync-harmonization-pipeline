@@ -43,7 +43,7 @@ _BRONZE_AUDIT_FIELDS: list[pa.Field] = [
 
 BRONZE_FIRMS_ARROW_SCHEMA = pa.schema(
     [
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
         pa.field("month", pa.int8(), nullable=False),
         pa.field("latitude", pa.float64(), nullable=False),
@@ -67,7 +67,7 @@ BRONZE_FIRMS_ARROW_SCHEMA = pa.schema(
 
 BRONZE_POWER_ARROW_SCHEMA = pa.schema(
     [
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
         pa.field("month", pa.int8(), nullable=False),
         pa.field("merra2_lat", pa.float64(), nullable=False),
@@ -86,7 +86,7 @@ BRONZE_POWER_ARROW_SCHEMA = pa.schema(
 
 BRONZE_MASK_PIXELS_ARROW_SCHEMA = pa.schema(
     [
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
         pa.field("month", pa.int8(), nullable=False),
         pa.field("obs_date", pa.date32(), nullable=False),
@@ -100,12 +100,37 @@ BRONZE_MASK_PIXELS_ARROW_SCHEMA = pa.schema(
     ]
 )
 
+BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA = pa.schema(
+    [
+        pa.field("shard_id", pa.string(), nullable=False),
+        pa.field("year", pa.int16(), nullable=False),
+        pa.field("month", pa.int8(), nullable=False),
+        pa.field("obs_date", pa.date32(), nullable=False),
+        pa.field("tile_id", pa.string(), nullable=False),
+        pa.field("h3_cell_sk", pa.uint64(), nullable=False),
+        pa.field("sensor_code", pa.string(), nullable=False),
+        pa.field("clear_land_px", pa.uint32(), nullable=False),
+        pa.field("fire_px", pa.uint32(), nullable=False),
+        pa.field("cloud_px", pa.uint32(), nullable=False),
+        pa.field("bowtie_px", pa.uint32(), nullable=False),
+        pa.field("glint_px", pa.uint32(), nullable=False),
+        pa.field("water_px", pa.uint32(), nullable=False),
+        pa.field("unprocessed_px", pa.uint32(), nullable=False),
+        pa.field("total_px", pa.uint32(), nullable=False),
+        pa.field("qa_valid_px", pa.uint32(), nullable=False),
+        pa.field("max_fire_mask_code", pa.int8(), nullable=False),
+        pa.field("max_frp_raw", pa.float32(), nullable=True),
+        *_BRONZE_AUDIT_FIELDS,
+    ]
+)
+
 BRONZE_APPEEARS_ARROW_SCHEMA = pa.schema(
     [
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
+        pa.field("lc_source_year", pa.int16(), nullable=False),
         pa.field("h3_cell_sk", pa.uint64(), nullable=False),
-        pa.field("h3_index_res7", pa.string(), nullable=False),
+        pa.field("h3_index", pa.string(), nullable=False),
         pa.field("obs_date", pa.date32(), nullable=False),
         pa.field("product_id", pa.string(), nullable=False),
         pa.field("layer_name", pa.string(), nullable=False),
@@ -122,7 +147,7 @@ BRONZE_APPEEARS_ARROW_SCHEMA = pa.schema(
 SILVER_FIRMS_ARROW_SCHEMA = pa.schema(
     [
         pa.field("detection_nk", pa.uint64(), nullable=False),
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
         pa.field("month", pa.int8(), nullable=False),
         pa.field("acq_date", pa.date32(), nullable=False),
@@ -161,7 +186,7 @@ SILVER_FIRMS_ARROW_SCHEMA = pa.schema(
 
 SILVER_MASKS_ARROW_SCHEMA = pa.schema(
     [
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
         pa.field("month", pa.int8(), nullable=False),
         pa.field("obs_date", pa.date32(), nullable=False),
@@ -189,7 +214,7 @@ SILVER_MASKS_ARROW_SCHEMA = pa.schema(
 SILVER_WEATHER_ARROW_SCHEMA = pa.schema(
     [
         pa.field("merra2_cell_key", pa.int64(), nullable=False),
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
         pa.field("month", pa.int8(), nullable=False),
         pa.field("obs_date", pa.date32(), nullable=False),
@@ -213,9 +238,10 @@ SILVER_WEATHER_ARROW_SCHEMA = pa.schema(
 SILVER_LAND_ARROW_SCHEMA = pa.schema(
     [
         pa.field("h3_cell_sk", pa.uint64(), nullable=False),
-        pa.field("h3_index_res7", pa.string(), nullable=False),
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("h3_index", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
+        pa.field("lc_source_year", pa.int16(), nullable=False),
         pa.field("valid_from_date", pa.date32(), nullable=False),
         pa.field("valid_to_date", pa.date32(), nullable=False),
         pa.field("lc_type1_igbp_code", pa.int8(), nullable=False),
@@ -233,12 +259,12 @@ SILVER_LAND_ARROW_SCHEMA = pa.schema(
 )
 
 # ---------------------------------------------------------------------------
-# GOLD STAR / SNOWFLAKE DATA MART SCHEMAS (2 Facts + 8 Dimensions)
+# GOLD STAR / SNOWFLAKE DATA MART SCHEMAS (2 Facts + 8 Dimensions + 3 ML)
 # ---------------------------------------------------------------------------
 GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA = pa.schema(
     [
         pa.field("detection_sk", pa.uint64(), nullable=False),
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
         pa.field("month", pa.int8(), nullable=False),
         pa.field("date_key", pa.int32(), nullable=False),
@@ -282,7 +308,7 @@ GOLD_FACT_GRID_DAILY_ARROW_SCHEMA = pa.schema(
     [
         pa.field("h3_cell_sk", pa.uint64(), nullable=False),
         pa.field("date_key", pa.int32(), nullable=False),
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
         pa.field("month", pa.int8(), nullable=False),
         pa.field("dominant_obs_mask_key", pa.int16(), nullable=False),
@@ -326,14 +352,31 @@ GOLD_DIM_DATE_ARROW_SCHEMA = pa.schema(
 GOLD_DIM_H3_CELL_ARROW_SCHEMA = pa.schema(
     [
         pa.field("h3_cell_sk", pa.uint64(), nullable=False),
-        pa.field("region_id", pa.string(), nullable=False),
-        pa.field("h3_index_res7", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
+        pa.field("h3_index", pa.string(), nullable=False),
+        pa.field("grid_resolution", pa.int8(), nullable=False),
         pa.field("h3_index_res5_parent", pa.string(), nullable=False),
         pa.field("h3_index_res6_parent", pa.string(), nullable=False),
         pa.field("centroid_lat", pa.float64(), nullable=False),
         pa.field("centroid_lon", pa.float64(), nullable=False),
         pa.field("cell_area_km2", pa.float64(), nullable=False),
         pa.field("merra2_cell_key", pa.int64(), nullable=False),
+        pa.field("biome_group", pa.string(), nullable=False),
+        pa.field("is_polar_ice", pa.bool_(), nullable=False),
+        pa.field("static_water_mask", pa.bool_(), nullable=False),
+    ]
+)
+
+HOT_GOLD_DIM_H3_CELL_ARROW_SCHEMA = pa.schema(
+    [
+        pa.field("h3_cell_sk", pa.uint64(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
+        pa.field("h3_index", pa.string(), nullable=False),
+        pa.field("grid_resolution", pa.int8(), nullable=False),
+        pa.field("centroid_lat", pa.float64(), nullable=False),
+        pa.field("centroid_lon", pa.float64(), nullable=False),
+        pa.field("biome_group", pa.string(), nullable=False),
+        pa.field("is_polar_ice", pa.bool_(), nullable=False),
         pa.field("static_water_mask", pa.bool_(), nullable=False),
     ]
 )
@@ -383,7 +426,7 @@ GOLD_DIM_OBSERVATION_MASK_ARROW_SCHEMA = pa.schema(
 GOLD_DIM_WEATHER_ARROW_SCHEMA = pa.schema(
     [
         pa.field("weather_key", pa.int64(), nullable=False),
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
         pa.field("month", pa.int8(), nullable=False),
         pa.field("merra2_cell_key", pa.int64(), nullable=False),
@@ -404,8 +447,9 @@ GOLD_DIM_WEATHER_ARROW_SCHEMA = pa.schema(
 GOLD_DIM_VEGETATION_LAND_ARROW_SCHEMA = pa.schema(
     [
         pa.field("veg_land_key", pa.int64(), nullable=False),
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
+        pa.field("lc_source_year", pa.int16(), nullable=False),
         pa.field("h3_cell_sk", pa.uint64(), nullable=False),
         pa.field("lc_type1_igbp_code", pa.int8(), nullable=False),
         pa.field("lc_type1_label", pa.string(), nullable=False),
@@ -426,7 +470,7 @@ GOLD_DIM_VEGETATION_LAND_ARROW_SCHEMA = pa.schema(
 GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA = pa.schema(
     [
         pa.field("fire_event_key", pa.string(), nullable=False),
-        pa.field("region_id", pa.string(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
         pa.field("year", pa.int16(), nullable=False),
         pa.field("month", pa.int8(), nullable=False),
         pa.field("start_datetime_utc", pa.timestamp("us", tz="UTC"), nullable=False),
@@ -441,11 +485,91 @@ GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA = pa.schema(
     ]
 )
 
+# ---------------------------------------------------------------------------
+# GOLD ML FEATURE STORE, TRAINING SAMPLES & HOTSPOT FORECAST SCHEMAS
+# ---------------------------------------------------------------------------
+_ML_GRID_FEATURE_FIELDS: list[pa.Field] = [
+    pa.field("h3_cell_sk", pa.uint64(), nullable=False),
+    pa.field("date_key", pa.int32(), nullable=False),
+    pa.field("shard_id", pa.string(), nullable=False),
+    pa.field("year", pa.int16(), nullable=False),
+    pa.field("month", pa.int8(), nullable=False),
+    pa.field("has_fire_label", pa.bool_(), nullable=False),
+    pa.field("has_modis_equiv_fire_label", pa.bool_(), nullable=False),
+    pa.field("frp_harmonized_mw_label", pa.float32(), nullable=False),
+    pa.field("is_sp_finalized", pa.bool_(), nullable=False),
+    pa.field("train_eligible", pa.bool_(), nullable=False),
+    pa.field("sample_weight", pa.float32(), nullable=False),
+    pa.field("vpd_kpa_lag1", pa.float32(), nullable=True),
+    pa.field("vpd_kpa_mean_7d", pa.float32(), nullable=True),
+    pa.field("vpd_kpa_max_14d", pa.float32(), nullable=True),
+    pa.field("vpd_kpa_mean_30d", pa.float32(), nullable=True),
+    pa.field("t2m_c_lag1", pa.float32(), nullable=True),
+    pa.field("t2m_c_mean_7d", pa.float32(), nullable=True),
+    pa.field("precip_sum_7d_mm", pa.float32(), nullable=True),
+    pa.field("precip_sum_30d_mm", pa.float32(), nullable=True),
+    pa.field("consec_dry_days", pa.int16(), nullable=False),
+    pa.field("gwettop_frac_lag1", pa.float32(), nullable=True),
+    pa.field("gwettop_delta_7d", pa.float32(), nullable=True),
+    pa.field("gwetroot_frac_lag1", pa.float32(), nullable=True),
+    pa.field("wind_u_ms_lag1", pa.float32(), nullable=True),
+    pa.field("wind_v_ms_lag1", pa.float32(), nullable=True),
+    pa.field("ws10m_ms_max_3d", pa.float32(), nullable=True),
+    pa.field("neighbor_ring1_fire_cells_t1", pa.uint16(), nullable=False),
+    pa.field("neighbor_ring1_max_frp_t1", pa.float32(), nullable=False),
+    pa.field("neighbor_ring2_fire_cells_t3", pa.uint16(), nullable=False),
+    pa.field("igbp_code", pa.int8(), nullable=False),
+    pa.field("lc_source_year", pa.int16(), nullable=False),
+    pa.field("fuel_group", pa.string(), nullable=False),
+    pa.field("ndvi_16d_shifted_lag", pa.float32(), nullable=True),
+    pa.field("ndvi_biome_zscore", pa.float32(), nullable=True),
+    pa.field("percent_tree_cover", pa.float32(), nullable=True),
+    pa.field("elevation_m", pa.float32(), nullable=True),
+    pa.field("slope_deg", pa.float32(), nullable=True),
+    pa.field("aspect_sin", pa.float32(), nullable=True),
+    pa.field("aspect_cos", pa.float32(), nullable=True),
+    pa.field("doy_sin", pa.float32(), nullable=False),
+    pa.field("doy_cos", pa.float32(), nullable=False),
+    pa.field("abs_latitude", pa.float32(), nullable=False),
+    pa.field("solar_declination_cos", pa.float32(), nullable=False),
+    pa.field("valid_sensor_passes_t1", pa.uint8(), nullable=False),
+    pa.field("clear_land_fraction_t1", pa.float32(), nullable=False),
+    pa.field("feature_spec_version", pa.string(), nullable=False),
+]
+
+GOLD_ML_GRID_DAILY_FEATURES_ARROW_SCHEMA = pa.schema(_ML_GRID_FEATURE_FIELDS)
+
+GOLD_ML_TRAINING_SAMPLES_ARROW_SCHEMA = pa.schema(
+    [
+        *_ML_GRID_FEATURE_FIELDS,
+        pa.field("sampling_stratum", pa.string(), nullable=False),
+        pa.field("sampling_prob", pa.float32(), nullable=False),
+        pa.field("is_positive_event", pa.bool_(), nullable=False),
+        pa.field("population_base_rate", pa.float32(), nullable=False),
+    ]
+)
+
+GOLD_ML_HOTSPOT_FORECASTS_ARROW_SCHEMA = pa.schema(
+    [
+        pa.field("h3_cell_sk", pa.uint64(), nullable=False),
+        pa.field("shard_id", pa.string(), nullable=False),
+        pa.field("forecast_issue_date", pa.date32(), nullable=False),
+        pa.field("target_date", pa.date32(), nullable=False),
+        pa.field("horizon_days", pa.int8(), nullable=False),
+        pa.field("fire_prob_calibrated", pa.float32(), nullable=False),
+        pa.field("expected_frp_mw", pa.float32(), nullable=False),
+        pa.field("risk_tier", pa.string(), nullable=False),
+        pa.field("model_version", pa.string(), nullable=False),
+        pa.field("processing_tier_input", pa.string(), nullable=False),
+    ]
+)
+
 DATASET_SCHEMAS: dict[str, pa.Schema] = {
     "bronze_firms_hotspots": BRONZE_FIRMS_ARROW_SCHEMA,
     "bronze_power_daily": BRONZE_POWER_ARROW_SCHEMA,
     "bronze_ornl_modis_subsets": BRONZE_MASK_PIXELS_ARROW_SCHEMA,
     "bronze_cmr_viirs_granules": BRONZE_MASK_PIXELS_ARROW_SCHEMA,
+    "bronze_compact_mask_cells": BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA,
     "bronze_appeears_rasters": BRONZE_APPEEARS_ARROW_SCHEMA,
     "silver_firms_detections": SILVER_FIRMS_ARROW_SCHEMA,
     "silver_observation_masks": SILVER_MASKS_ARROW_SCHEMA,
@@ -461,4 +585,7 @@ DATASET_SCHEMAS: dict[str, pa.Schema] = {
     "dim_weather": GOLD_DIM_WEATHER_ARROW_SCHEMA,
     "dim_vegetation_land": GOLD_DIM_VEGETATION_LAND_ARROW_SCHEMA,
     "dim_fire_event": GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
+    "ml_grid_daily_features": GOLD_ML_GRID_DAILY_FEATURES_ARROW_SCHEMA,
+    "ml_training_samples": GOLD_ML_TRAINING_SAMPLES_ARROW_SCHEMA,
+    "ml_hotspot_forecasts": GOLD_ML_HOTSPOT_FORECASTS_ARROW_SCHEMA,
 }

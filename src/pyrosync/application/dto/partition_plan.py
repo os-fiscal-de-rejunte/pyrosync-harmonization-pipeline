@@ -15,7 +15,7 @@ class PartitionWorkUnit:
 
     unit_key: str
     source_api: SourceAPI
-    region_id: str
+    shard_id: str
     product: str
     tier: ProcessingTier
     window: DateWindow

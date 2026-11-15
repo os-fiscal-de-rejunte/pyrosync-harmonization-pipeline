@@ -15,13 +15,13 @@ import rasterio
 from numpy.typing import NDArray
 
 from pyrosync.domain.contracts.arrow_schemas import BRONZE_APPEEARS_ARROW_SCHEMA
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import SpatialShardSpec
 from pyrosync.domain.models.value_objects import IngestionAudit
 from pyrosync.domain.ports.decoders import RasterSwathDecoderPort
 from pyrosync.infrastructure.decoders._common import (
     attach_audit_and_align,
     empty_bronze_lazyframe,
-    region_polygon_mask,
+    shard_polygon_mask,
 )
 from pyrosync.infrastructure.decoders.sinusoidal_proj import R_EARTH_M
 
@@ -123,19 +123,24 @@ def _compute_horn_slope_aspect(
 
 
 class GeoTiffAppeearsDecoder(RasterSwathDecoderPort):
-    """Decodes AppEEARS GeoTIFF layers onto H3 Res 7 cells matching BRONZE_APPEEARS_ARROW_SCHEMA."""
+    """Decodes AppEEARS GeoTIFF layers onto conformed H3 cells for BRONZE_APPEEARS."""
+
+    def __init__(self, grid_resolution: int = 6) -> None:
+        self._grid_resolution = grid_resolution
 
     def decode_file(
         self,
         blob_path: Path,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         product: str,
         audit: IngestionAudit,
         *,
         layer_name: str | None = None,
         obs_date: date | None = None,
+        grid_resolution: int | None = None,
     ) -> pl.LazyFrame:
         resolved_layer = _infer_layer_name(blob_path, layer_name)
+        target_res = grid_resolution if grid_resolution is not None else self._grid_resolution
         is_dem = "nasadem" in product.lower() or "nasadem" in resolved_layer.lower()
         is_categorical = any(hint in resolved_layer.lower() for hint in _CATEGORICAL_HINTS)
 
@@ -189,7 +194,7 @@ class GeoTiffAppeearsDecoder(RasterSwathDecoderPort):
                 slope_2d = np.full((nrows, ncols), np.nan, dtype=np.float64)
                 aspect_2d = np.full((nrows, ncols), np.nan, dtype=np.float64)
 
-        valid = np.isfinite(band_f64) & region_polygon_mask(region, lon_2d, lat_2d)
+        valid = np.isfinite(band_f64) & shard_polygon_mask(shard, lon_2d, lat_2d)
         if not np.any(valid):
             return empty_bronze_lazyframe(BRONZE_APPEEARS_ARROW_SCHEMA)
 
@@ -245,16 +250,17 @@ class GeoTiffAppeearsDecoder(RasterSwathDecoderPort):
             px_df.lazy()
             .with_columns(
                 plh3.latlng_to_cell(
-                    "latitude", "longitude", region.h3_resolution, return_dtype=pl.UInt64
+                    "latitude", "longitude", target_res, return_dtype=pl.UInt64
                 ).alias("h3_cell_sk")
             )
             .group_by("h3_cell_sk")
             .agg(aggs)
             .with_columns(
-                pl.lit(region.region_id).cast(pl.Utf8).alias("region_id"),
+                pl.lit(shard.shard_id).cast(pl.Utf8).alias("shard_id"),
                 pl.lit(resolved_date.year).cast(pl.Int16).alias("year"),
-                plh3.int_to_str("h3_cell_sk").cast(pl.Utf8).alias("h3_index_res7"),
+                plh3.int_to_str("h3_cell_sk").cast(pl.Utf8).alias("h3_index"),
                 pl.lit(resolved_date).cast(pl.Date).alias("obs_date"),
+                pl.lit(resolved_date.year).cast(pl.Int16).alias("lc_source_year"),
                 pl.lit(product).cast(pl.Utf8).alias("product_id"),
                 pl.lit(resolved_layer).cast(pl.Utf8).alias("layer_name"),
             )

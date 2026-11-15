@@ -17,9 +17,9 @@ from pyrosync.application.use_cases.gold_dimensions import GoldDimensionBuilderU
 from pyrosync.application.use_cases.gold_harmonization import GoldHarmonizationUseCase
 from pyrosync.application.use_cases.silver_cleaning import SilverCleaningUseCase
 from pyrosync.domain.exceptions import ConfigurationError
-from pyrosync.domain.models.entities import RegionSpec, SensorSpec
+from pyrosync.domain.models.entities import SensorSpec, SpatialShardSpec
 from pyrosync.domain.models.enums import SensorFamily, SourceAPI
-from pyrosync.domain.models.value_objects import PartitionScope
+from pyrosync.domain.models.value_objects import ShardScope
 from pyrosync.domain.ports.checkpoints import CheckpointStorePort
 from pyrosync.domain.ports.telemetry import MetricsCollectorPort, TelemetryLoggerPort
 
@@ -42,7 +42,7 @@ class SpBackfillReconcilerUseCase:
         silver_cleaning: SilverCleaningUseCase,
         gold_dimensions: GoldDimensionBuilderUseCase,
         gold_harmonization: GoldHarmonizationUseCase,
-        regions: Sequence[RegionSpec],
+        shards: Sequence[SpatialShardSpec],
         sensors: Sequence[SensorSpec],
         logger: TelemetryLoggerPort,
         metrics: MetricsCollectorPort,
@@ -53,7 +53,7 @@ class SpBackfillReconcilerUseCase:
         self._silver = silver_cleaning
         self._gold_dims = gold_dimensions
         self._gold_harm = gold_harmonization
-        self._regions_by_id = {r.region_id: r for r in regions}
+        self._shards_by_id = {s.shard_id: s for s in shards}
         self._sensors = list(sensors)
         self._logger = logger
         self._metrics = metrics
@@ -62,12 +62,12 @@ class SpBackfillReconcilerUseCase:
         """Re-ingests newly confirmed SP partitions and rebuilds Silver + Gold."""
         t0 = time.perf_counter()
         run_id = request.run_id or f"reconcile-{uuid4().hex[:12]}"
-        target_regions = (
-            list(request.region_ids) if request.region_ids else list(self._regions_by_id.keys())
+        target_shards = (
+            list(request.shard_ids) if request.shard_ids else list(self._shards_by_id.keys())
         )
-        for rid in target_regions:
-            if rid not in self._regions_by_id:
-                raise ConfigurationError(f"Unknown region_id requested: {rid!r}")
+        for sid in target_shards:
+            if sid not in self._shards_by_id:
+                raise ConfigurationError(f"Unknown shard_id requested: {sid!r}")
 
         sp_cutoffs_by_family, max_sp_by_product = await self._watermarks.resolve_sp_cutoffs(
             self._sensors
@@ -83,13 +83,13 @@ class SpBackfillReconcilerUseCase:
         units_skipped = 0
 
         families = sorted({s.sensor_family for s in self._sensors}, key=lambda f: f.value)
-        for region_id in target_regions:
+        for shard_id in target_shards:
             pending_windows: dict[SensorFamily, tuple[date, date]] = {}
             for fam in families:
                 cutoff = sp_cutoffs_by_family.get(fam, date(1970, 1, 1))
                 win = self._watermarks.detect_backfill_scope(
                     fam,
-                    region_id,
+                    shard_id,
                     cutoff,
                     default_lookback_days=request.lookback_days,
                 )
@@ -107,13 +107,13 @@ class SpBackfillReconcilerUseCase:
             nrt_dates = [
                 wm.nrt_watermark
                 for fam in families
-                if (wm := self._checkpoints.get_watermark(fam, region_id)) is not None
+                if (wm := self._checkpoints.get_watermark(fam, shard_id)) is not None
                 and wm.nrt_watermark is not None
             ]
             silver_dates = [
                 dt
                 for yr, mo, _ in month_windows
-                if (dt := self._silver.max_partition_date(region_id, yr, mo)) is not None
+                if (dt := self._silver.max_partition_date(shard_id, yr, mo)) is not None
             ]
             effective_cutoff = (
                 request.as_of_date
@@ -125,7 +125,7 @@ class SpBackfillReconcilerUseCase:
                 IngestRequest(
                     start_date=min_start,
                     end_date=max_end,
-                    region_ids=(region_id,),
+                    shard_ids=(shard_id,),
                     source_apis=_RECONCILE_APIS,
                     include_static=False,
                     force_reingest_sp=True,
@@ -142,7 +142,7 @@ class SpBackfillReconcilerUseCase:
                 CleanRequest(
                     start_date=min_start,
                     end_date=max_end,
-                    region_ids=(region_id,),
+                    shard_ids=(shard_id,),
                     datasets=("firms", "masks", "weather"),
                     run_id=run_id,
                 )
@@ -156,13 +156,13 @@ class SpBackfillReconcilerUseCase:
                 min(sp_cutoffs_by_family.values()) if sp_cutoffs_by_family else date(1970, 1, 1)
             )
             for year, month, _m_win in month_windows:
-                self._gold_dims.build_partition_dimensions(region_id, year, month, run_id)
+                self._gold_dims.build_partition_dimensions(shard_id, year, month, run_id)
                 det_rows, grid_rows = self._gold_harm.build_partition(
-                    region_id, year, month, sp_cutoffs_str, effective_cutoff, run_id
+                    shard_id, year, month, sp_cutoffs_str, effective_cutoff, run_id
                 )
                 _, last_dom = calendar.monthrange(year, month)
                 month_finalized = date(year, month, last_dom) <= all_sp_cutoff
-                scope = PartitionScope(region_id=region_id, year=year, month=month)
+                scope = ShardScope(shard_id=shard_id, year=year, month=month)
                 self._checkpoints.record_partition_manifest(
                     layer="gold",
                     dataset_name="fact_fire_detections",
@@ -171,7 +171,7 @@ class SpBackfillReconcilerUseCase:
                     row_count=det_rows,
                     is_sp_finalized=month_finalized,
                 )
-                part_key = f"region_id={region_id}/year={year}/month={month}"
+                part_key = f"shard_id={shard_id}/year={year}/month={month}"
                 commits.append(
                     PartitionCommitResult(
                         dataset_name="fact_fire_detections",
@@ -194,7 +194,7 @@ class SpBackfillReconcilerUseCase:
             for fam, (_, fam_end) in pending_windows.items():
                 self._watermarks.advance_watermark(
                     fam,
-                    region_id,
+                    shard_id,
                     sp_finalized=fam_end,
                     availability_max_sp=max_avail,
                 )

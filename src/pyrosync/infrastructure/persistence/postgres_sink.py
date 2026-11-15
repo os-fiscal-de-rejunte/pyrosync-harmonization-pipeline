@@ -16,6 +16,7 @@ from psycopg import sql
 
 from pyrosync.domain.contracts.arrow_schemas import (
     BRONZE_APPEEARS_ARROW_SCHEMA,
+    BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA,
     BRONZE_FIRMS_ARROW_SCHEMA,
     BRONZE_MASK_PIXELS_ARROW_SCHEMA,
     BRONZE_POWER_ARROW_SCHEMA,
@@ -29,6 +30,10 @@ from pyrosync.domain.contracts.arrow_schemas import (
     GOLD_DIM_WEATHER_ARROW_SCHEMA,
     GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA,
     GOLD_FACT_GRID_DAILY_ARROW_SCHEMA,
+    GOLD_ML_GRID_DAILY_FEATURES_ARROW_SCHEMA,
+    GOLD_ML_HOTSPOT_FORECASTS_ARROW_SCHEMA,
+    GOLD_ML_TRAINING_SAMPLES_ARROW_SCHEMA,
+    HOT_GOLD_DIM_H3_CELL_ARROW_SCHEMA,
     SILVER_FIRMS_ARROW_SCHEMA,
     SILVER_LAND_ARROW_SCHEMA,
     SILVER_MASKS_ARROW_SCHEMA,
@@ -53,61 +58,85 @@ class MedallionDatasetSpec:
     db_schema: Literal["bronze", "silver", "gold"]
     partition_cols: tuple[str, ...]
     arrow_schema: pa.Schema
+    unique_key: tuple[str, ...] = ()
 
 
 MEDALLION_DATASET_SPECS: dict[str, MedallionDatasetSpec] = {
-    # Bronze (5)
+    # Bronze (6)
     "bronze_firms_hotspots": MedallionDatasetSpec(
-        "bronze", ("region_id", "year", "month"), BRONZE_FIRMS_ARROW_SCHEMA
+        "bronze", ("shard_id", "year", "month"), BRONZE_FIRMS_ARROW_SCHEMA
     ),
     "bronze_power_daily": MedallionDatasetSpec(
-        "bronze", ("region_id", "year", "month"), BRONZE_POWER_ARROW_SCHEMA
+        "bronze", ("shard_id", "year", "month"), BRONZE_POWER_ARROW_SCHEMA
     ),
     "bronze_ornl_modis_subsets": MedallionDatasetSpec(
-        "bronze", ("region_id", "year", "month"), BRONZE_MASK_PIXELS_ARROW_SCHEMA
+        "bronze", ("shard_id", "year", "month"), BRONZE_MASK_PIXELS_ARROW_SCHEMA
     ),
     "bronze_cmr_viirs_granules": MedallionDatasetSpec(
-        "bronze", ("region_id", "year", "month"), BRONZE_MASK_PIXELS_ARROW_SCHEMA
+        "bronze", ("shard_id", "year", "month"), BRONZE_MASK_PIXELS_ARROW_SCHEMA
+    ),
+    "bronze_compact_mask_cells": MedallionDatasetSpec(
+        "bronze", ("shard_id", "year", "month"), BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA
     ),
     "bronze_appeears_rasters": MedallionDatasetSpec(
-        "bronze", ("region_id", "year"), BRONZE_APPEEARS_ARROW_SCHEMA
+        "bronze", ("shard_id", "year"), BRONZE_APPEEARS_ARROW_SCHEMA
     ),
     # Silver (4)
     "silver_firms_detections": MedallionDatasetSpec(
-        "silver", ("region_id", "year", "month"), SILVER_FIRMS_ARROW_SCHEMA
+        "silver", ("shard_id", "year", "month"), SILVER_FIRMS_ARROW_SCHEMA
     ),
     "silver_observation_masks": MedallionDatasetSpec(
-        "silver", ("region_id", "year", "month"), SILVER_MASKS_ARROW_SCHEMA
+        "silver", ("shard_id", "year", "month"), SILVER_MASKS_ARROW_SCHEMA
     ),
     "silver_meteorology_daily": MedallionDatasetSpec(
-        "silver", ("region_id", "year", "month"), SILVER_WEATHER_ARROW_SCHEMA
+        "silver", ("shard_id", "year", "month"), SILVER_WEATHER_ARROW_SCHEMA
     ),
     "silver_land_context": MedallionDatasetSpec(
-        "silver", ("region_id", "year"), SILVER_LAND_ARROW_SCHEMA
+        "silver", ("shard_id", "year"), SILVER_LAND_ARROW_SCHEMA
     ),
-    # Gold (10)
+    # Gold (13)
     "fact_fire_detections": MedallionDatasetSpec(
-        "gold", ("region_id", "year", "month"), GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA
+        "gold", ("shard_id", "year", "month"), GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA
     ),
     "fact_grid_daily_fire_state": MedallionDatasetSpec(
-        "gold", ("region_id", "year", "month"), GOLD_FACT_GRID_DAILY_ARROW_SCHEMA
+        "gold", ("shard_id", "year", "month"), GOLD_FACT_GRID_DAILY_ARROW_SCHEMA
     ),
     "dim_date": MedallionDatasetSpec("gold", (), GOLD_DIM_DATE_ARROW_SCHEMA),
-    "dim_h3_cell": MedallionDatasetSpec("gold", ("region_id",), GOLD_DIM_H3_CELL_ARROW_SCHEMA),
+    "dim_h3_cell": MedallionDatasetSpec("gold", ("shard_id",), GOLD_DIM_H3_CELL_ARROW_SCHEMA),
     "dim_merra2_grid": MedallionDatasetSpec("gold", (), GOLD_DIM_MERRA2_GRID_ARROW_SCHEMA),
     "dim_sensor": MedallionDatasetSpec("gold", (), GOLD_DIM_SENSOR_ARROW_SCHEMA),
     "dim_observation_mask": MedallionDatasetSpec(
         "gold", (), GOLD_DIM_OBSERVATION_MASK_ARROW_SCHEMA
     ),
     "dim_weather": MedallionDatasetSpec(
-        "gold", ("region_id", "year", "month"), GOLD_DIM_WEATHER_ARROW_SCHEMA
+        "gold", ("shard_id", "year", "month"), GOLD_DIM_WEATHER_ARROW_SCHEMA
     ),
     "dim_vegetation_land": MedallionDatasetSpec(
-        "gold", ("region_id", "year"), GOLD_DIM_VEGETATION_LAND_ARROW_SCHEMA
+        "gold", ("shard_id", "year"), GOLD_DIM_VEGETATION_LAND_ARROW_SCHEMA
     ),
     "dim_fire_event": MedallionDatasetSpec(
-        "gold", ("region_id", "year"), GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA
+        "gold", ("shard_id", "year"), GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA
     ),
+    "ml_grid_daily_features": MedallionDatasetSpec(
+        "gold", ("shard_id", "year", "month"), GOLD_ML_GRID_DAILY_FEATURES_ARROW_SCHEMA
+    ),
+    "ml_training_samples": MedallionDatasetSpec(
+        "gold", ("shard_id", "year"), GOLD_ML_TRAINING_SAMPLES_ARROW_SCHEMA
+    ),
+    "ml_hotspot_forecasts": MedallionDatasetSpec(
+        "gold", ("shard_id",), GOLD_ML_HOTSPOT_FORECASTS_ARROW_SCHEMA
+    ),
+}
+
+HOT_MEDALLION_DATASET_SPECS: dict[str, MedallionDatasetSpec] = {
+    "fact_fire_detections": MEDALLION_DATASET_SPECS["fact_fire_detections"],
+    "fact_grid_daily_fire_state": MEDALLION_DATASET_SPECS["fact_grid_daily_fire_state"],
+    "dim_date": MEDALLION_DATASET_SPECS["dim_date"],
+    "dim_h3_cell": MedallionDatasetSpec("gold", ("shard_id",), HOT_GOLD_DIM_H3_CELL_ARROW_SCHEMA),
+    "dim_sensor": MEDALLION_DATASET_SPECS["dim_sensor"],
+    "dim_observation_mask": MEDALLION_DATASET_SPECS["dim_observation_mask"],
+    "dim_fire_event": MEDALLION_DATASET_SPECS["dim_fire_event"],
+    "ml_hotspot_forecasts": MEDALLION_DATASET_SPECS["ml_hotspot_forecasts"],
 }
 
 

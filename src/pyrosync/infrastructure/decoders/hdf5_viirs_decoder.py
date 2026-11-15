@@ -16,14 +16,14 @@ from numpy.typing import NDArray
 
 from pyrosync.domain.contracts.arrow_schemas import BRONZE_MASK_PIXELS_ARROW_SCHEMA
 from pyrosync.domain.exceptions import PyroSyncError
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import SpatialShardSpec
 from pyrosync.domain.models.value_objects import IngestionAudit
 from pyrosync.domain.ports.decoders import RasterSwathDecoderPort
 from pyrosync.infrastructure.decoders._common import (
     attach_audit_and_align,
     empty_bronze_lazyframe,
     infer_sensor_code,
-    region_polygon_mask,
+    shard_polygon_mask,
 )
 from pyrosync.infrastructure.decoders.sinusoidal_proj import sinusoidal_grid_latlon
 
@@ -179,7 +179,7 @@ def _extract_valid_frp(
 
 def _build_mask_dataframe(
     *,
-    region: RegionSpec,
+    shard: SpatialShardSpec,
     obs_date: date,
     sensor_code: str,
     lats: NDArray[np.float64],
@@ -191,7 +191,7 @@ def _build_mask_dataframe(
     n_rows = int(lats.size)
     return pl.DataFrame(
         {
-            "region_id": pl.Series([region.region_id] * n_rows, dtype=pl.Utf8),
+            "shard_id": pl.Series([shard.shard_id] * n_rows, dtype=pl.Utf8),
             "year": pl.Series([obs_date.year] * n_rows, dtype=pl.Int16),
             "month": pl.Series([obs_date.month] * n_rows, dtype=pl.Int8),
             "obs_date": pl.Series([obs_date] * n_rows, dtype=pl.Date),
@@ -211,7 +211,7 @@ class Hdf5ViirsDecoder(RasterSwathDecoderPort):
     def decode_file(
         self,
         blob_path: Path,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         product: str,
         audit: IngestionAudit,
         *,
@@ -236,7 +236,7 @@ class Hdf5ViirsDecoder(RasterSwathDecoderPort):
             lat_2d, lon_2d, globe_valid = sinusoidal_grid_latlon(
                 h_tile, v_tile, nrows=nrows, ncols=ncols
             )
-            aoi_mask = (globe_valid & region_polygon_mask(region, lon_2d, lat_2d)).ravel()
+            aoi_mask = (globe_valid & shard_polygon_mask(shard, lon_2d, lat_2d)).ravel()
             if not np.any(aoi_mask):
                 return empty_bronze_lazyframe(BRONZE_MASK_PIXELS_ARROW_SCHEMA)
 
@@ -254,7 +254,7 @@ class Hdf5ViirsDecoder(RasterSwathDecoderPort):
             frp_series = _extract_valid_frp(frp_ds, aoi_mask, int(np.sum(aoi_mask)))
 
             df = _build_mask_dataframe(
-                region=region,
+                shard=shard,
                 obs_date=resolved_date,
                 sensor_code=infer_sensor_code(product),
                 lats=lat_2d.ravel()[aoi_mask],
@@ -269,7 +269,7 @@ class Hdf5ViirsDecoder(RasterSwathDecoderPort):
         self,
         fire_nc_path: Path,
         geo_nc_path: Path,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         product: str,
         audit: IngestionAudit,
         *,
@@ -307,7 +307,7 @@ class Hdf5ViirsDecoder(RasterSwathDecoderPort):
             if lon_fill is not None:
                 valid_geo &= lon_64 != float(np.asarray(lon_fill).flat[0])
 
-            aoi_mask = (valid_geo & region_polygon_mask(region, lon_64, lat_64)).ravel()
+            aoi_mask = (valid_geo & shard_polygon_mask(shard, lon_64, lat_64)).ravel()
             if not np.any(aoi_mask):
                 return empty_bronze_lazyframe(BRONZE_MASK_PIXELS_ARROW_SCHEMA)
 
@@ -328,7 +328,7 @@ class Hdf5ViirsDecoder(RasterSwathDecoderPort):
             frp_series = _extract_valid_frp(frp_ds, aoi_mask, n_valid)
 
             df = _build_mask_dataframe(
-                region=region,
+                shard=shard,
                 obs_date=resolved_date,
                 sensor_code=infer_sensor_code(product),
                 lats=lat_64.ravel()[aoi_mask],

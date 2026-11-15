@@ -1,4 +1,4 @@
-"""Pydantic YAML validation models and typed loaders for regions, sensors, and harmonization."""
+"""Pydantic YAML validation models and typed loaders for shards, sensors, and harmonization."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import yaml
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from pyrosync.domain.exceptions import ConfigurationError
-from pyrosync.domain.models.entities import AoiPresetSpec, RegionSpec, SensorEpoch, SensorSpec
+from pyrosync.domain.models.entities import AoiPresetSpec, SensorEpoch, SensorSpec
 from pyrosync.domain.models.enums import SensorFamily
 from pyrosync.domain.models.value_objects import BoundingBox
 
@@ -53,58 +53,6 @@ class GeoJsonPolygonConfig(BaseModel):
                     raise ValueError(f"GeoJSON coordinate out of WGS84 bounds: {coord!r}")
             if ring[0] != ring[-1]:
                 raise ValueError("GeoJSON Polygon ring must be explicitly closed (ring[0] == [-1])")
-        return self
-
-
-class RegionConfig(BaseModel):
-    """Validated AOI region specification from regions.yaml."""
-
-    region_id: str = Field(..., pattern=r"^[a-z0-9_]+$")
-    display_name: str = Field(..., min_length=1)
-    bbox: BBoxConfig
-    geojson_polygon: GeoJsonPolygonConfig | None = None
-    h3_resolution: int = Field(default=7, ge=5, le=9)
-    sub_h3_resolution: int = Field(default=8, ge=6, le=10)
-    timezone_iana: str = Field(..., min_length=1)
-    fire_season_months: list[int] = Field(..., min_length=1)
-
-    @model_validator(mode="after")
-    def _validate_region_invariants(self) -> RegionConfig:
-        if self.sub_h3_resolution < self.h3_resolution:
-            raise ValueError("sub_h3_resolution must be >= h3_resolution")
-        if any(not 1 <= month <= 12 for month in self.fire_season_months):
-            raise ValueError(f"Invalid fire_season_months entries: {self.fire_season_months}")
-        return self
-
-    def to_domain(self) -> RegionSpec:
-        return RegionSpec(
-            region_id=self.region_id,
-            display_name=self.display_name,
-            bbox=self.bbox.to_domain(),
-            h3_resolution=self.h3_resolution,
-            sub_h3_resolution=self.sub_h3_resolution,
-            timezone_iana=self.timezone_iana,
-            fire_season_months=tuple(self.fire_season_months),
-            geojson_polygon=(
-                self.geojson_polygon.model_dump() if self.geojson_polygon is not None else None
-            ),
-        )
-
-
-class RegionsManifest(BaseModel):
-    """Root schema for configs/regions.yaml."""
-
-    regions: list[RegionConfig] = Field(..., min_length=1)
-
-    @model_validator(mode="after")
-    def _validate_unique_region_ids(self) -> RegionsManifest:
-        seen: set[str] = set()
-        for region in self.regions:
-            if region.region_id == "__sentinel__":
-                raise ValueError("region_id '__sentinel__' is reserved")
-            if region.region_id in seen:
-                raise ValueError(f"Duplicate region_id in regions manifest: {region.region_id!r}")
-            seen.add(region.region_id)
         return self
 
 
@@ -342,12 +290,6 @@ def load_yaml_model[TModel: BaseModel](path: Path, model_cls: type[TModel]) -> T
         return model_cls.model_validate(raw)
     except (OSError, yaml.YAMLError, ValidationError) as exc:
         raise ConfigurationError(f"Failed to load configuration from {path}: {exc}") from exc
-
-
-def load_regions(config_dir: Path) -> list[RegionSpec]:
-    """Loads and validates configs/regions.yaml into domain RegionSpec entities."""
-    manifest = load_yaml_model(config_dir / "regions.yaml", RegionsManifest)
-    return [region.to_domain() for region in manifest.regions]
 
 
 def load_sensors(config_dir: Path) -> list[SensorSpec]:

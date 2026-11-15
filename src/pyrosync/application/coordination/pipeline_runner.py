@@ -20,7 +20,7 @@ from pyrosync.application.use_cases.gold_dimensions import GoldDimensionBuilderU
 from pyrosync.application.use_cases.gold_harmonization import GoldHarmonizationUseCase
 from pyrosync.application.use_cases.silver_cleaning import SilverCleaningUseCase
 from pyrosync.domain.exceptions import ConfigurationError
-from pyrosync.domain.models.entities import RegionSpec, SensorSpec
+from pyrosync.domain.models.entities import SensorSpec, SpatialShardSpec
 from pyrosync.domain.ports.telemetry import MetricsCollectorPort, TelemetryLoggerPort
 
 
@@ -34,7 +34,7 @@ class PipelineRunner:
         silver_cleaning: SilverCleaningUseCase,
         gold_harmonization: GoldHarmonizationUseCase,
         watermark_service: WatermarkService,
-        regions: Sequence[RegionSpec],
+        shards: Sequence[SpatialShardSpec],
         sensors: Sequence[SensorSpec],
         logger: TelemetryLoggerPort,
         metrics: MetricsCollectorPort,
@@ -44,7 +44,7 @@ class PipelineRunner:
         self._silver = silver_cleaning
         self._gold_harm = gold_harmonization
         self._watermarks = watermark_service
-        self._regions_by_id = {r.region_id: r for r in regions}
+        self._shards_by_id = {s.shard_id: s for s in shards}
         self._sensors = list(sensors)
         self._logger = logger
         self._metrics = metrics
@@ -58,26 +58,26 @@ class PipelineRunner:
         """Executes Seeding -> Bronze -> Silver -> Gold and returns PipelineRunReport."""
         started_at = datetime.now(UTC)
         run_id = request.run_id or f"run-{uuid4().hex[:12]}"
-        target_region_ids = (
-            tuple(request.region_ids) if request.region_ids else tuple(self._regions_by_id.keys())
+        target_shard_ids = (
+            tuple(request.shard_ids) if request.shard_ids else tuple(self._shards_by_id.keys())
         )
-        target_regions: list[RegionSpec] = []
-        for rid in target_region_ids:
-            if rid not in self._regions_by_id:
-                raise ConfigurationError(f"Unknown region_id requested: {rid!r}")
-            target_regions.append(self._regions_by_id[rid])
+        target_shards: list[SpatialShardSpec] = []
+        for sid in target_shard_ids:
+            if sid not in self._shards_by_id:
+                raise ConfigurationError(f"Unknown shard_id requested: {sid!r}")
+            target_shards.append(self._shards_by_id[sid])
 
         self._logger.info(
             "pipeline_run_started",
             run_id=run_id,
             start_date=request.start_date.isoformat(),
             end_date=request.end_date.isoformat(),
-            regions=list(target_region_ids),
+            shards=list(target_shard_ids),
         )
 
         # 1. Seed conformed global dimensions + isolated single-copy sentinels once
         self._gold_dims.seed_conformed_dimensions(
-            regions=target_regions,
+            shards=target_shards,
             sensors=self._sensors,
             start_year=request.start_date.year,
             end_year=request.end_date.year,
@@ -89,7 +89,7 @@ class PipelineRunner:
             IngestRequest(
                 start_date=request.start_date,
                 end_date=request.end_date,
-                region_ids=target_region_ids,
+                shard_ids=target_shard_ids,
                 source_apis=request.source_apis,
                 include_static=request.include_static,
                 run_id=run_id,
@@ -103,7 +103,7 @@ class PipelineRunner:
             CleanRequest(
                 start_date=request.start_date,
                 end_date=request.end_date,
-                region_ids=target_region_ids,
+                shard_ids=target_shard_ids,
                 run_id=run_id,
             )
         )
@@ -119,18 +119,18 @@ class PipelineRunner:
         gold_units = 0
         month_scopes = iter_month_windows(request.start_date, request.end_date)
 
-        for region_id in target_region_ids:
+        for shard_id in target_shard_ids:
             for year, month, _ in month_scopes:
-                self._gold_dims.build_partition_dimensions(region_id, year, month, run_id)
+                self._gold_dims.build_partition_dimensions(shard_id, year, month, run_id)
                 det_rows, grid_rows = self._gold_harm.build_partition(
-                    region_id=region_id,
+                    shard_id=shard_id,
                     year=year,
                     month=month,
                     sp_cutoffs=sp_cutoffs_str,
                     effective_cutoff_date=effective_cutoff,
                     run_id=run_id,
                 )
-                part_key = f"region_id={region_id}/year={year}/month={month}"
+                part_key = f"shard_id={shard_id}/year={year}/month={month}"
                 gold_commits.append(
                     PartitionCommitResult(
                         dataset_name="fact_fire_detections",

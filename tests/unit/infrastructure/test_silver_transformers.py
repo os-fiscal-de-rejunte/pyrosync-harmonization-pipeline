@@ -46,7 +46,7 @@ def test_silver_firms_transformer_14_vs_15_col_h3_and_lazy_quarantine(
     rows = [
         # 14-col NRT VIIRS Suomi-NPP valid
         {
-            "region_id": "cerrado",
+            "shard_id": "81817ffffffffff",
             "year": 2025,
             "month": 9,
             "latitude": -8.7512,
@@ -70,13 +70,13 @@ def test_silver_firms_transformer_14_vs_15_col_h3_and_lazy_quarantine(
             "source_endpoint": "/api/area",
             "source_product": "VIIRS_SNPP_NRT",
             "processing_tier": "NRT",
-            "partition_key": "region_id=cerrado/year=2025/month=9",
+            "partition_key": "shard_id=81817ffffffffff/year=2025/month=9",
             "payload_checksum_sha256": _SHA,
             "raw_blob_uri": None,
         },
         # Duplicate NRT same coord/time but newer ingestion -> must win intra-tier dedup
         {
-            "region_id": "cerrado",
+            "shard_id": "81817ffffffffff",
             "year": 2025,
             "month": 9,
             "latitude": -8.7512,
@@ -100,13 +100,13 @@ def test_silver_firms_transformer_14_vs_15_col_h3_and_lazy_quarantine(
             "source_endpoint": "/api/area",
             "source_product": "VIIRS_SNPP_NRT",
             "processing_tier": "NRT",
-            "partition_key": "region_id=cerrado/year=2025/month=9",
+            "partition_key": "shard_id=81817ffffffffff/year=2025/month=9",
             "payload_checksum_sha256": _SHA,
             "raw_blob_uri": None,
         },
         # 15-col SP MODIS Terra valid
         {
-            "region_id": "cerrado",
+            "shard_id": "81817ffffffffff",
             "year": 2025,
             "month": 9,
             "latitude": -8.7508,
@@ -130,13 +130,13 @@ def test_silver_firms_transformer_14_vs_15_col_h3_and_lazy_quarantine(
             "source_endpoint": "/api/area",
             "source_product": "MODIS_SP",
             "processing_tier": "SP",
-            "partition_key": "region_id=cerrado/year=2025/month=9",
+            "partition_key": "shard_id=81817ffffffffff/year=2025/month=9",
             "payload_checksum_sha256": _SHA,
             "raw_blob_uri": None,
         },
         # Invalid row: lat=99.0 + negative FRP -> must stay safe in polars_h3 & quarantine cleanly
         {
-            "region_id": "cerrado",
+            "shard_id": "81817ffffffffff",
             "year": 2025,
             "month": 9,
             "latitude": 99.0,
@@ -160,7 +160,7 @@ def test_silver_firms_transformer_14_vs_15_col_h3_and_lazy_quarantine(
             "source_endpoint": "/api/area",
             "source_product": "VIIRS_NOAA20_NRT",
             "processing_tier": "NRT",
-            "partition_key": "region_id=cerrado/year=2025/month=9",
+            "partition_key": "shard_id=81817ffffffffff/year=2025/month=9",
             "payload_checksum_sha256": _SHA,
             "raw_blob_uri": None,
         },
@@ -194,6 +194,7 @@ def test_silver_firms_transformer_14_vs_15_col_h3_and_lazy_quarantine(
     assert viirs_row["confidence_tier"] == "HIGH"
     assert viirs_row["is_provisional"] is True
     assert viirs_row["thermal_anomaly_type"] == -1
+    assert viirs_row["h3_cell_sk"] == h3.str_to_int(h3.latlng_to_cell(-8.7512, -45.5021, 6))
     assert viirs_row["h3_index_res7"] == h3.latlng_to_cell(-8.7512, -45.5021, 7)
     assert viirs_row["h3_index_res8"] == h3.latlng_to_cell(-8.7512, -45.5021, 8)
     assert 0.0 <= viirs_row["local_solar_hour"] < 24.0
@@ -217,7 +218,7 @@ def test_silver_masks_transformer_modis_and_viirs_l3_l2_bitmasks(
     monkeypatch.setattr(pl.LazyFrame, "collect", _forbid_collect)
     lat0, lon0 = -8.75, -45.50
     base_row = {
-        "region_id": "cerrado",
+        "shard_id": "81817ffffffffff",
         "year": 2025,
         "month": 9,
         "obs_date": date(2025, 9, 2),
@@ -229,7 +230,7 @@ def test_silver_masks_transformer_modis_and_viirs_l3_l2_bitmasks(
         "source_api": "CMR_LPDAAC",
         "source_endpoint": "/granules",
         "processing_tier": "SP",
-        "partition_key": "region_id=cerrado/year=2025/month=9",
+        "partition_key": "shard_id=81817ffffffffff/year=2025/month=9",
         "payload_checksum_sha256": _SHA,
         "raw_blob_uri": None,
     }
@@ -378,7 +379,7 @@ def test_silver_weather_transformer_snapping_magnus_tetens_and_quarantine(
 ) -> None:
     monkeypatch.setattr(pl.LazyFrame, "collect", _forbid_collect)
     base = {
-        "region_id": "cerrado",
+        "shard_id": "81817ffffffffff",
         "year": 2025,
         "month": 9,
         "obs_date_yyyymmdd": "20250912",
@@ -395,7 +396,7 @@ def test_silver_weather_transformer_snapping_magnus_tetens_and_quarantine(
         "source_endpoint": "/regional",
         "source_product": "POWER_MERRA2",
         "processing_tier": "REANALYSIS",
-        "partition_key": "region_id=cerrado/year=2025/month=9",
+        "partition_key": "shard_id=81817ffffffffff/year=2025/month=9",
         "payload_checksum_sha256": _SHA,
         "raw_blob_uri": None,
     }
@@ -450,17 +451,17 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(pl.LazyFrame, "collect", _forbid_collect)
-    cell_land = h3.str_to_int(h3.latlng_to_cell(-8.75, -45.50, 7))
-    cell_water = h3.str_to_int(h3.latlng_to_cell(-8.85, -45.40, 7))
-    cell_bad_255 = h3.str_to_int(h3.latlng_to_cell(-8.95, -45.30, 7))
-    cell_bad_99 = h3.str_to_int(h3.latlng_to_cell(-9.05, -45.20, 7))
+    cell_land = h3.str_to_int(h3.latlng_to_cell(-8.75, -45.50, 6))
+    cell_water = h3.str_to_int(h3.latlng_to_cell(-8.85, -45.40, 6))
+    cell_bad_255 = h3.str_to_int(h3.latlng_to_cell(-8.95, -45.30, 6))
+    cell_bad_99 = h3.str_to_int(h3.latlng_to_cell(-9.05, -45.20, 6))
     h3_land = h3.int_to_str(cell_land)
     h3_water = h3.int_to_str(cell_water)
     h3_bad_255 = h3.int_to_str(cell_bad_255)
     h3_bad_99 = h3.int_to_str(cell_bad_99)
 
     base = {
-        "region_id": "cerrado",
+        "shard_id": "81817ffffffffff",
         "slope_deg_raw": None,
         "aspect_deg_raw": None,
         "ingestion_id": "ing-app-1",
@@ -468,7 +469,7 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
         "source_api": "APPEEARS",
         "source_endpoint": "/bundle",
         "processing_tier": "STATIC",
-        "partition_key": "region_id=cerrado/year=2025",
+        "partition_key": "shard_id=81817ffffffffff/year=2025",
         "payload_checksum_sha256": _SHA,
         "raw_blob_uri": None,
     }
@@ -477,8 +478,9 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
         {
             **base,
             "year": 2000,
+            "lc_source_year": 2000,
             "h3_cell_sk": cell_land,
-            "h3_index_res7": h3_land,
+            "h3_index": h3_land,
             "obs_date": date(2000, 2, 11),
             "product_id": "NASADEM_HGT.001",
             "layer_name": "NASADEM_HGT",
@@ -490,8 +492,9 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
         {
             **base,
             "year": 2025,
+            "lc_source_year": 2024,
             "h3_cell_sk": cell_land,
-            "h3_index_res7": h3_land,
+            "h3_index": h3_land,
             "obs_date": date(2025, 1, 1),
             "product_id": "MCD12Q1.061",
             "layer_name": "LC_Type1",
@@ -500,8 +503,9 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
         {
             **base,
             "year": 2025,
+            "lc_source_year": 2025,
             "h3_cell_sk": cell_land,
-            "h3_index_res7": h3_land,
+            "h3_index": h3_land,
             "obs_date": date(2025, 1, 1),
             "product_id": "MOD44B.061",
             "layer_name": "Percent_Tree_Cover",
@@ -511,8 +515,9 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
         {
             **base,
             "year": 2025,
+            "lc_source_year": 2025,
             "h3_cell_sk": cell_land,
-            "h3_index_res7": h3_land,
+            "h3_index": h3_land,
             "obs_date": date(2025, 8, 29),
             "product_id": "MOD13Q1.061",
             "layer_name": "NDVI",
@@ -521,8 +526,9 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
         {
             **base,
             "year": 2025,
+            "lc_source_year": 2025,
             "h3_cell_sk": cell_land,
-            "h3_index_res7": h3_land,
+            "h3_index": h3_land,
             "obs_date": date(2025, 9, 6),
             "product_id": "MOD13Q1.061",
             "layer_name": "NDVI",
@@ -531,8 +537,9 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
         {
             **base,
             "year": 2025,
+            "lc_source_year": 2025,
             "h3_cell_sk": cell_land,
-            "h3_index_res7": h3_land,
+            "h3_index": h3_land,
             "obs_date": date(2025, 9, 14),
             "product_id": "MOD13Q1.061",
             "layer_name": "NDVI",
@@ -542,8 +549,9 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
         {
             **base,
             "year": 2025,
+            "lc_source_year": 2025,
             "h3_cell_sk": cell_water,
-            "h3_index_res7": h3_water,
+            "h3_index": h3_water,
             "obs_date": date(2025, 1, 1),
             "product_id": "MCD12Q1.061",
             "layer_name": "LC_Type1",
@@ -553,8 +561,9 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
         {
             **base,
             "year": 2025,
+            "lc_source_year": 2025,
             "h3_cell_sk": cell_water,
-            "h3_index_res7": h3_water,
+            "h3_index": h3_water,
             "obs_date": date(2025, 8, 29),
             "product_id": "MOD13Q1.061",
             "layer_name": "NDVI",
@@ -564,8 +573,9 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
         {
             **base,
             "year": 2025,
+            "lc_source_year": 2025,
             "h3_cell_sk": cell_bad_255,
-            "h3_index_res7": h3_bad_255,
+            "h3_index": h3_bad_255,
             "obs_date": date(2025, 1, 1),
             "product_id": "MCD12Q1.061",
             "layer_name": "LC_Type1",
@@ -574,8 +584,9 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
         {
             **base,
             "year": 2025,
+            "lc_source_year": 2025,
             "h3_cell_sk": cell_bad_99,
-            "h3_index_res7": h3_bad_99,
+            "h3_index": h3_bad_99,
             "obs_date": date(2025, 1, 1),
             "product_id": "MCD12Q1.061",
             "layer_name": "LC_Type1",
@@ -617,6 +628,7 @@ def test_silver_land_transformer_broadcast_and_scd2_intervals(
     ]
     for r in land_rows:
         assert r["lc_type1_igbp_code"] == 9
+        assert r["lc_source_year"] == 2024
         assert r["percent_tree_cover"] == pytest.approx(30.0)
         assert r["percent_non_tree_veg"] == pytest.approx(70.0)
         assert r["elevation_m"] == pytest.approx(420.0)

@@ -11,7 +11,7 @@ from pydantic import SecretStr
 
 from pyrosync.domain.contracts.arrow_schemas import BRONZE_FIRMS_ARROW_SCHEMA
 from pyrosync.domain.exceptions import AuthenticationError, ConfigurationError, PyroSyncError
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SourceAPI
 from pyrosync.domain.models.value_objects import DateWindow, IngestionAudit, SpatialTile
 from pyrosync.domain.ports.extractors import DataAvailabilityPort, DataExtractorPort
@@ -75,7 +75,7 @@ class FirmsExtractor(DataExtractorPort, DataAvailabilityPort):
 
     async def extract_partition(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         window: DateWindow,
         tile: SpatialTile | None,
         product: str,
@@ -88,10 +88,10 @@ class FirmsExtractor(DataExtractorPort, DataAvailabilityPort):
                 f"got {window.days}"
             )
 
-        bbox = tile.bbox if tile is not None else region.bbox
+        bbox = tile.bbox if tile is not None else shard.primary_bbox
         tile_tag = tile.tile_id if tile is not None else "full"
         partition_key = (
-            f"region_id={region.region_id}/year={window.start.year}/month={window.start.month}"
+            f"shard_id={shard.shard_id}/year={window.start.year}/month={window.start.month}"
         )
         redacted_endpoint = (
             f"/api/area/csv/{{MAP_KEY}}/{product}/{bbox.as_csv_bbox()}"
@@ -105,12 +105,12 @@ class FirmsExtractor(DataExtractorPort, DataAvailabilityPort):
         response = await self._http.get(request_url, tokens=float(window.days))
         payload = response.content
         rel_key = (
-            f"firms/{region.region_id}/{product}/"
+            f"firms/{shard.shard_id}/{product}/"
             f"{window.start.isoformat()}_{window.days}d_{tile_tag}_{run_id}.csv"
         )
         blob_uri, sha256 = self._raw_blob_store.put_bytes(rel_key, payload)
         audit = IngestionAudit(
-            ingestion_id=f"firms-{region.region_id}-{product}-{window.start:%Y%m%d}-{run_id}",
+            ingestion_id=f"firms-{shard.shard_id}-{product}-{window.start:%Y%m%d}-{run_id}",
             ingested_at_utc=datetime.now(UTC),
             source_api=SourceAPI.FIRMS,
             source_endpoint=redacted_endpoint,
@@ -141,7 +141,7 @@ class FirmsExtractor(DataExtractorPort, DataAvailabilityPort):
         type_expr = pl.col("type").cast(pl.Int8) if "type" in cols else pl.lit(None, dtype=pl.Int8)
 
         normalized = df.lazy().with_columns(
-            pl.lit(region.region_id).alias("region_id"),
+            pl.lit(shard.shard_id).alias("shard_id"),
             pl.col("acq_date").str.slice(0, 4).cast(pl.Int16).alias("year"),
             pl.col("acq_date").str.slice(5, 2).cast(pl.Int8).alias("month"),
             pl.col(mir_col).cast(pl.Float32).alias("bright_mir_raw_k"),

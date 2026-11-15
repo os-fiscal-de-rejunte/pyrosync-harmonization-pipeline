@@ -10,7 +10,7 @@ from pandera.typing import polars as pat
 class BronzeFirmsContract(pa_pl.DataFrameModel):
     """Schema contract for lossless 14-col NRT and 15-col SP FIRMS Bronze rows."""
 
-    region_id: pat.Series[pl.Utf8]
+    shard_id: pat.Series[pl.Utf8]
     year: pat.Series[pl.Int16]
     month: pat.Series[pl.Int8]
     latitude: pat.Series[pl.Float64] = pa_pl.Field(ge=-90.0, le=90.0)
@@ -33,7 +33,7 @@ class BronzeFirmsContract(pa_pl.DataFrameModel):
 class BronzePowerContract(pa_pl.DataFrameModel):
     """Schema contract for NASA POWER MERRA-2 daily Bronze rows."""
 
-    region_id: pat.Series[pl.Utf8]
+    shard_id: pat.Series[pl.Utf8]
     year: pat.Series[pl.Int16]
     month: pat.Series[pl.Int8]
     merra2_lat: pat.Series[pl.Float64] = pa_pl.Field(ge=-90.0, le=90.0)
@@ -51,7 +51,7 @@ class BronzePowerContract(pa_pl.DataFrameModel):
 class BronzeMaskPixelsContract(pa_pl.DataFrameModel):
     """Schema contract for decoded MODIS/VIIRS pixel-level observation mask Bronze rows."""
 
-    region_id: pat.Series[pl.Utf8]
+    shard_id: pat.Series[pl.Utf8]
     year: pat.Series[pl.Int16]
     month: pat.Series[pl.Int8]
     obs_date: pat.Series[pl.Date]
@@ -66,10 +66,11 @@ class BronzeMaskPixelsContract(pa_pl.DataFrameModel):
 class BronzeAppeearsContract(pa_pl.DataFrameModel):
     """Schema contract for AppEEARS zonal H3 land/topography Bronze rows."""
 
-    region_id: pat.Series[pl.Utf8]
+    shard_id: pat.Series[pl.Utf8]
     year: pat.Series[pl.Int16]
+    lc_source_year: pat.Series[pl.Int16]
     h3_cell_sk: pat.Series[pl.UInt64]
-    h3_index_res7: pat.Series[pl.Utf8]
+    h3_index: pat.Series[pl.Utf8]
     obs_date: pat.Series[pl.Date]
     product_id: pat.Series[pl.Utf8]
     layer_name: pat.Series[pl.Utf8]

@@ -11,7 +11,7 @@ from pyrosync.application.coordination.async_dispatcher import AsyncDispatcher
 from pyrosync.application.dto.partition_plan import PartitionWorkUnit
 from pyrosync.domain.models.entities import PartitionWatermark
 from pyrosync.domain.models.enums import ProcessingTier, SensorFamily, SourceAPI, WorkUnitStatus
-from pyrosync.domain.models.value_objects import DateWindow, PartitionScope
+from pyrosync.domain.models.value_objects import DateWindow, ShardScope
 from pyrosync.domain.ports.checkpoints import CheckpointStorePort
 from pyrosync.domain.ports.telemetry import MetricsCollectorPort, TelemetryLoggerPort
 
@@ -28,7 +28,7 @@ class _StubCheckpointStore(CheckpointStorePort):
         self,
         unit_key: str,
         source_api: SourceAPI,
-        region_id: str,
+        shard_id: str,
         partition_key: str,
         status: WorkUnitStatus,
         *,
@@ -41,7 +41,7 @@ class _StubCheckpointStore(CheckpointStorePort):
         self.transitions.append((unit_key, status, error_message))
 
     def get_watermark(
-        self, sensor_family: SensorFamily, region_id: str
+        self, sensor_family: SensorFamily, shard_id: str
     ) -> PartitionWatermark | None:
         return None
 
@@ -52,14 +52,14 @@ class _StubCheckpointStore(CheckpointStorePort):
         self,
         layer: str,
         dataset_name: str,
-        scope: PartitionScope,
+        scope: ShardScope,
         manifest_hash: str,
         row_count: int,
         is_sp_finalized: bool,
     ) -> None:
         return None
 
-    def is_partition_finalized(self, layer: str, dataset_name: str, scope: PartitionScope) -> bool:
+    def is_partition_finalized(self, layer: str, dataset_name: str, scope: ShardScope) -> bool:
         return False
 
     def get_appeears_task(self, task_name: str) -> tuple[str, str] | None:
@@ -69,7 +69,7 @@ class _StubCheckpointStore(CheckpointStorePort):
         self,
         task_name: str,
         task_id: str,
-        region_id: str,
+        shard_id: str,
         product_bundle: str,
         date_window: str,
         status: str,
@@ -108,14 +108,14 @@ def _make_units(count: int) -> list[PartitionWorkUnit]:
         PartitionWorkUnit(
             unit_key=f"unit_{i:02d}",
             source_api=SourceAPI.FIRMS,
-            region_id="cerrado",
+            shard_id="81817ffffffffff",
             product="VIIRS_NOAA20_SP",
             tier=ProcessingTier.SP,
             window=win,
             tile=None,
-            partition_key="region_id=cerrado/year=2025/month=9",
+            partition_key="shard_id=81817ffffffffff/year=2025/month=9",
             target_dataset="bronze_firms_hotspots",
-            partition_tuple=("cerrado", 2025, 9),
+            partition_tuple=("81817ffffffffff", 2025, 9),
             is_finalized_sp=False,
         )
         for i in range(count)

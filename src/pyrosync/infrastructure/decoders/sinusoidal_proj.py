@@ -8,11 +8,9 @@ from collections.abc import Sequence
 
 import numpy as np
 import pyproj
-import shapely
 from numpy.typing import NDArray
-from shapely.geometry import box, shape
 
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import SpatialShardSpec
 from pyrosync.domain.ports.decoders import SpatialTileResolverPort
 
 R_EARTH_M = 6_371_007.181
@@ -119,16 +117,10 @@ class SinusoidalTileResolver(SpatialTileResolverPort):
             raise ValueError(f"step_deg must be > 0, got {step_deg}")
         self._step_deg = step_deg
 
-    def resolve_sinusoidal_tiles(self, region: RegionSpec) -> tuple[str, ...]:
-        if region.geojson_polygon is not None:
-            poly = shape(region.geojson_polygon)
-            rings = region.geojson_polygon["coordinates"]
-            ring_samples = [_sample_ring_segments(ring, self._step_deg) for ring in rings]
-            perim_lon = np.concatenate([lon for lon, _ in ring_samples])
-            perim_lat = np.concatenate([lat for _, lat in ring_samples])
-        else:
-            b = region.bbox
-            poly = box(b.west, b.south, b.east, b.north)
+    def resolve_sinusoidal_tiles(self, shard: SpatialShardSpec) -> tuple[str, ...]:
+        lon_chunks: list[NDArray[np.float64]] = []
+        lat_chunks: list[NDArray[np.float64]] = []
+        for b in shard.span.split_antimeridian():
             bbox_ring = [
                 (b.west, b.south),
                 (b.east, b.south),
@@ -136,20 +128,19 @@ class SinusoidalTileResolver(SpatialTileResolverPort):
                 (b.west, b.north),
                 (b.west, b.south),
             ]
-            perim_lon, perim_lat = _sample_ring_segments(bbox_ring, self._step_deg)
+            r_lon, r_lat = _sample_ring_segments(bbox_ring, self._step_deg)
+            lon_chunks.append(r_lon)
+            lat_chunks.append(r_lat)
+            nx = max(2, int(math.ceil((b.east - b.west) / self._step_deg)) + 1)
+            ny = max(2, int(math.ceil((b.north - b.south) / self._step_deg)) + 1)
+            gx = np.linspace(b.west, b.east, nx, dtype=np.float64)
+            gy = np.linspace(b.south, b.north, ny, dtype=np.float64)
+            grid_lon, grid_lat = np.meshgrid(gx, gy)
+            lon_chunks.append(grid_lon.ravel())
+            lat_chunks.append(grid_lat.ravel())
 
-        min_lon, min_lat, max_lon, max_lat = poly.bounds
-        nx = max(2, int(math.ceil((max_lon - min_lon) / self._step_deg)) + 1)
-        ny = max(2, int(math.ceil((max_lat - min_lat) / self._step_deg)) + 1)
-        gx = np.linspace(min_lon, max_lon, nx, dtype=np.float64)
-        gy = np.linspace(min_lat, max_lat, ny, dtype=np.float64)
-        grid_lon, grid_lat = np.meshgrid(gx, gy)
-        flat_lon = grid_lon.ravel()
-        flat_lat = grid_lat.ravel()
-        inside = np.asarray(shapely.intersects_xy(poly, flat_lon, flat_lat), dtype=np.bool_)
-
-        all_lon = np.concatenate([perim_lon, flat_lon[inside]])
-        all_lat = np.concatenate([perim_lat, flat_lat[inside]])
+        all_lon = np.concatenate(lon_chunks) if lon_chunks else np.empty(0, dtype=np.float64)
+        all_lat = np.concatenate(lat_chunks) if lat_chunks else np.empty(0, dtype=np.float64)
         if all_lon.size == 0:
             return ()
 
