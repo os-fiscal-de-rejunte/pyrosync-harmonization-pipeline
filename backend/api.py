@@ -11,10 +11,12 @@ import httpx
 import yaml
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 from shapely import Point
 
 from backend.banco import consulta
 from backend.calendario import consultar as consultar_calendario
+from backend.cenario import calcular_cenario
 from backend.geografia import paises
 from backend.previsao_global import prever as prever_global
 
@@ -327,6 +329,21 @@ def calendario(
     return consultar_calendario(
         inicio, fim, pais, area, regiao, sensor, processamento, camada, max_dias, REGIOES_DETALHADAS
     )
+
+
+class PedidoCenario(BaseModel):
+    pais: str = Field(min_length=2, max_length=120)
+    regiao: str | None = Field(default=None, max_length=120)
+    celula_id: str = Field(min_length=10, max_length=20)
+    delta_temperatura: float = Field(ge=-5, le=5, allow_inf_nan=False)
+    delta_umidade: float = Field(ge=-20, le=20, allow_inf_nan=False)
+    delta_vento: float = Field(ge=-3, le=3, allow_inf_nan=False)
+
+
+@app.post("/api/cenario")
+def cenario(pedido: PedidoCenario):
+    return calcular_cenario(pedido.pais, pedido.regiao, pedido.celula_id, pedido.delta_temperatura,
+                            pedido.delta_umidade, pedido.delta_vento, REGIOES_DETALHADAS)
 
 
 @app.get("/api/previsao")
