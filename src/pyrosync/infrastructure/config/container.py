@@ -267,6 +267,12 @@ def build_container(
     )
     sensors = tuple(load_sensors(loaded_settings.config_dir))
     harmonization = load_harmonization_config(loaded_settings.config_dir)
+    if harmonization.grid_resolution != shards_manifest.grid_resolution:
+        raise ConfigurationError(
+            "Mismatched grid_resolution between harmonization.yaml "
+            f"({harmonization.grid_resolution}) and shards.yaml "
+            f"({shards_manifest.grid_resolution})."
+        )
     grid_res = shards_manifest.grid_resolution
     det_h3_res = shards_manifest.detection_h3_resolution
     sub_h3_res = shards_manifest.sub_h3_resolution
