@@ -598,3 +598,32 @@ def test_sparse_inverted_ring_neighbors_pentagon_and_training_samples(tmp_path: 
     assert samples["population_base_rate"].to_list() == pytest.approx(
         [expected_base_rate] * samples.height, rel=1e-5
     )
+
+    # Zero-eligible or empty recomputation must cleanly retire stale ml_training_samples leaves
+    stale_part = (
+        tmp_path / "gold" / "ml_training_samples" / f"shard_id={target_shard}" / "year=2025"
+    )
+    assert stale_part.exists()
+    empty_feats = pl.LazyFrame(
+        schema=arrow_schema_to_polars(GOLD_ML_GRID_DAILY_FEATURES_ARROW_SCHEMA)
+    )
+    gold_repo.write_partitioned_atomic(
+        empty_feats,
+        "ml_grid_daily_features",
+        ["shard_id", "year", "month"],
+        GOLD_ML_GRID_DAILY_FEATURES_ARROW_SCHEMA,
+        "ml-zero-feats",
+        replace_partitions=True,
+        target_partitions=[(target_shard, 2025, 9)],
+    )
+    retired_written = ml_uc.build_training_samples([target_shard], 2025, "ml-train-retire")
+    assert retired_written == 0
+    assert not stale_part.exists()
+    assert (
+        gold_repo.scan(
+            "ml_training_samples",
+            expected_arrow_schema=GOLD_ML_TRAINING_SAMPLES_ARROW_SCHEMA,
+        )
+        .collect()
+        .is_empty()
+    )

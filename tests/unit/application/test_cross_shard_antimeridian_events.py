@@ -558,3 +558,72 @@ async def test_antimeridian_sp_backfill_reconciles_depth1_neighbor_events_and_re
             ).height
             == 0
         )
+
+
+def test_st_dbscan_inherited_key_tie_breaks_deterministically_on_equal_timestamp() -> None:
+    strategy = STDBSCANEventStrategy(
+        eps_spatial_m=1500.0,
+        eps_temporal_hours=24.0,
+        min_samples=2,
+        shard_res=1,
+    )
+    halo_ts = datetime(2025, 8, 31, 23, 30, tzinfo=UTC)
+
+    cell_west = h3.latlng_to_cell(LAT_WEST, LON_WEST, 6)
+    cell_east = h3.latlng_to_cell(LAT_EAST, LON_EAST, 6)
+    row_z = {
+        "detection_nk": 100,
+        "acq_datetime_utc": halo_ts,
+        "latitude": LAT_WEST,
+        "longitude": LON_WEST,
+        "h3_cell_sk": h3.str_to_int(cell_west),
+        "shard_id": SHARD_WEST,
+    }
+    row_a = {
+        "detection_nk": 200,
+        "acq_datetime_utc": halo_ts,
+        "latitude": LAT_WEST + 0.0005,
+        "longitude": LON_WEST,
+        "h3_cell_sk": h3.str_to_int(cell_west),
+        "shard_id": SHARD_WEST,
+    }
+    row_cur = {
+        "detection_nk": 300,
+        "acq_datetime_utc": datetime(2025, 9, 1, 0, 30, tzinfo=UTC),
+        "latitude": LAT_EAST,
+        "longitude": LON_EAST,
+        "h3_cell_sk": h3.str_to_int(cell_east),
+        "shard_id": SHARD_EAST,
+    }
+    det_lf = pl.DataFrame([row_cur]).lazy()
+    prior_z_first = pl.DataFrame(
+        [
+            {"detection_nk": 100, "fire_event_key": "z_shard_20250831_999"},
+            {"detection_nk": 200, "fire_event_key": "a_shard_20250831_001"},
+        ]
+    ).lazy()
+    prior_a_first = pl.DataFrame(
+        [
+            {"detection_nk": 200, "fire_event_key": "a_shard_20250831_001"},
+            {"detection_nk": 100, "fire_event_key": "z_shard_20250831_999"},
+        ]
+    ).lazy()
+
+    out_fwd_lf, _ = strategy.cluster_events(
+        det_lf,
+        pl.DataFrame([row_z, row_a, row_cur]).lazy(),
+        SHARD_EAST,
+        2025,
+        9,
+        prior_committed_events_lf=prior_z_first,
+    )
+    out_rev_lf, _ = strategy.cluster_events(
+        det_lf,
+        pl.DataFrame([row_a, row_z, row_cur]).lazy(),
+        SHARD_EAST,
+        2025,
+        9,
+        prior_committed_events_lf=prior_a_first,
+    )
+    assert out_fwd_lf.collect()["fire_event_key"].to_list() == ["a_shard_20250831_001"]
+    assert out_rev_lf.collect()["fire_event_key"].to_list() == ["a_shard_20250831_001"]

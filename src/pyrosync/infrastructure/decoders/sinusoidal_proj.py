@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -206,17 +207,37 @@ class SinusoidalH3LutStore:
     mixed sensor grid shapes (1200x1200, 2400x2400, 4800x4800, etc.) never collide.
     """
 
-    def __init__(self, lut_root: Path, *, shard_resolution: int = 1) -> None:
+    def __init__(
+        self,
+        lut_root: Path,
+        *,
+        shard_resolution: int = 1,
+        max_cache_entries: int = 4,
+    ) -> None:
         if not 0 <= shard_resolution <= 15:
             raise ValueError(f"Invalid shard_resolution: {shard_resolution}")
+        if max_cache_entries < 0:
+            raise ValueError(f"max_cache_entries must be >= 0, got {max_cache_entries}")
         self._lut_root = Path(lut_root)
         self._shard_resolution = shard_resolution
+        self._max_cache_entries = max_cache_entries
         self._lock = threading.Lock()
-        self._cache: dict[tuple[int, int, int, int, int], pl.DataFrame] = {}
+        self._cache: OrderedDict[tuple[int, int, int, int, int], pl.DataFrame] = OrderedDict()
 
     @property
     def lut_root(self) -> Path:
         return self._lut_root
+
+    def _cache_put(self, key: tuple[int, int, int, int, int], df: pl.DataFrame) -> None:
+        if self._max_cache_entries <= 0:
+            return
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            self._cache[key] = df
+            return
+        while len(self._cache) >= self._max_cache_entries:
+            self._cache.popitem(last=False)
+        self._cache[key] = df
 
     def lut_path(
         self,
@@ -250,15 +271,16 @@ class SinusoidalH3LutStore:
         with self._lock:
             cached = self._cache.get(key)
             if cached is not None:
+                self._cache.move_to_end(key)
                 return cached
             if path.exists():
                 loaded = pl.read_parquet(path)
-                self._cache[key] = loaded
+                self._cache_put(key, loaded)
                 return loaded
 
             built = self._build_lut_df(h, v, nrows, ncols, grid_res)
             atomic_write_parquet(built, path)
-            self._cache[key] = built
+            self._cache_put(key, built)
             return built
 
     def scan_or_build(
@@ -270,8 +292,19 @@ class SinusoidalH3LutStore:
         grid_res: int = 6,
     ) -> pl.LazyFrame:
         """Ensures the Parquet LUT exists on disk and returns a lazy Parquet scan."""
-        self.get_or_build(h, v, nrows, ncols, grid_res)
-        return pl.scan_parquet(self.lut_path(h, v, nrows, ncols, grid_res))
+        path = self.lut_path(h, v, nrows, ncols, grid_res)
+        with self._lock:
+            if not path.exists():
+                key = (h, v, nrows, ncols, grid_res)
+                cached = self._cache.get(key)
+                if cached is not None:
+                    self._cache.move_to_end(key)
+                    atomic_write_parquet(cached, path)
+                else:
+                    built = self._build_lut_df(h, v, nrows, ncols, grid_res)
+                    atomic_write_parquet(built, path)
+                    self._cache_put(key, built)
+        return pl.scan_parquet(path)
 
     def _build_lut_df(
         self,

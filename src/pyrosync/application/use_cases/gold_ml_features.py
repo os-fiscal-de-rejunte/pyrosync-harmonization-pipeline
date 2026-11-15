@@ -327,9 +327,19 @@ class GoldMLFeatureUseCase:
             pl.len().alias("total"),
             pl.col("has_fire_label").cast(pl.Int64).sum().alias("pos"),
         ).collect(engine="streaming")
-        total = int(counts["total"].item())
+        samples_schema = arrow_schema_to_polars(GOLD_ML_TRAINING_SAMPLES_ARROW_SCHEMA)
+        out_parts = [(sid, year) for sid in target_shards]
+        total = int(counts["total"].item() or 0)
         if total == 0:
-            return 0
+            return self._gold.write_partitioned_atomic(
+                pl.LazyFrame(schema=samples_schema),
+                "ml_training_samples",
+                list(_PART_COLS_YEARLY),
+                GOLD_ML_TRAINING_SAMPLES_ARROW_SCHEMA,
+                run_id,
+                replace_partitions=True,
+                target_partitions=out_parts,
+            )
         pos = int(counts["pos"].item() or 0)
         pop_base_rate = float(pos / total)
 
@@ -339,7 +349,6 @@ class GoldMLFeatureUseCase:
             pl.struct(["h3_cell_sk", "date_key"]).hash(seed=seed) % scale
         ) < neg_threshold
 
-        samples_schema = arrow_schema_to_polars(GOLD_ML_TRAINING_SAMPLES_ARROW_SCHEMA)
         sampled_lf = (
             eligible_lf.filter(pl.col("has_fire_label") | is_sampled_neg)
             .with_columns(
@@ -358,13 +367,6 @@ class GoldMLFeatureUseCase:
             .cast(samples_schema)
         )
 
-        # Determine non-empty shards to replace cleanly without touching unrelated shards
-        active_shards = (
-            sampled_lf.select("shard_id").unique().collect(engine="streaming")["shard_id"].to_list()
-        )
-        if not active_shards:
-            return 0
-        out_parts = [(str(sid), year) for sid in sorted(active_shards)]
         return self._gold.write_partitioned_atomic(
             sampled_lf,
             "ml_training_samples",

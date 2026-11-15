@@ -377,21 +377,36 @@ def harmonize(
         )
         container.gold_dimensions.refresh_h3_cell_biomes(list(target_ids), run_id)
 
+        known_shard_ids = (
+            {s.shard_id for s in target_shards}
+            | {s.shard_id for s in container.shards}
+            | {s.shard_id for s in container.shard_registry.all_land_shards()}
+        )
+        all_families = sorted({s.sensor_family for s in container.sensors}, key=lambda f: f.value)
+        shard_cutoffs_map = container.watermark_service.finalized_cutoffs_for_shards(
+            sorted(known_shard_ids), all_families
+        )
+
         commits: list[PartitionCommitResult] = []
         total_rows = 0
         units = 0
         month_scopes = iter_month_windows(start, end)
+        built_dims: set[tuple[str, int, int]] = set()
+        dirty_neighbors: set[tuple[str, int, int]] = set()
+        owner_refresh: dict[str, set[int]] = {}
+
+        def _record_gold_commits(sid: str, yr: int, mo: int, det_r: int, grid_r: int) -> None:
+            nonlocal total_rows
+            part_key = f"shard_id={sid}/year={yr}/month={mo}"
+            commits.append(PartitionCommitResult("fact_fire_detections", part_key, det_r))
+            commits.append(PartitionCommitResult("fact_grid_daily_fire_state", part_key, grid_r))
+            total_rows += det_r + grid_r
+
         for sid in target_ids:
-            sp_cutoffs: dict[str, date] = {}
-            for family in SensorFamily:
-                wm = container.checkpoint_store.get_watermark(family, sid)
-                sp_cutoffs[family.value] = (
-                    wm.sp_finalized_watermark
-                    if wm is not None and wm.sp_finalized_watermark is not None
-                    else date(1970, 1, 1)
-                )
+            sp_cutoffs = shard_cutoffs_map[sid]
             for year, month, _ in month_scopes:
                 container.gold_dimensions.build_partition_dimensions(sid, year, month, run_id)
+                built_dims.add((sid, year, month))
                 gold_res = container.gold_harmonization.build_partition(
                     shard_id=sid,
                     year=year,
@@ -399,24 +414,39 @@ def harmonize(
                     sp_cutoffs=sp_cutoffs,
                     effective_cutoff_date=cutoff,
                     run_id=run_id,
+                    propagate_neighbors=True,
+                    neighbor_sp_cutoffs=shard_cutoffs_map,
                 )
-                if gold_res.touched_owner_shards:
-                    container.gold_harmonization.reconcile_event_owners(
-                        gold_res.touched_owner_shards,
-                        gold_res.affected_years or (year,),
-                        run_id,
-                    )
-                part_key = f"shard_id={sid}/year={year}/month={month}"
-                commits.append(
-                    PartitionCommitResult("fact_fire_detections", part_key, gold_res.det_rows)
-                )
-                commits.append(
-                    PartitionCommitResult(
-                        "fact_grid_daily_fire_state", part_key, gold_res.grid_rows
-                    )
-                )
-                total_rows += gold_res.det_rows + gold_res.grid_rows
+                for nb_id in gold_res.dirty_neighbor_shards:
+                    if nb_id in known_shard_ids:
+                        dirty_neighbors.add((nb_id, year, month))
+                for own_id in gold_res.touched_owner_shards:
+                    if own_id in known_shard_ids:
+                        owner_refresh.setdefault(own_id, set()).update(gold_res.affected_years)
+                _record_gold_commits(sid, year, month, gold_res.det_rows, gold_res.grid_rows)
                 units += 1
+
+        for nb_id, year, month in sorted(dirty_neighbors):
+            if (nb_id, year, month) not in built_dims:
+                container.gold_dimensions.build_partition_dimensions(nb_id, year, month, run_id)
+                built_dims.add((nb_id, year, month))
+            nb_res = container.gold_harmonization.build_partition(
+                shard_id=nb_id,
+                year=year,
+                month=month,
+                sp_cutoffs=shard_cutoffs_map[nb_id],
+                effective_cutoff_date=cutoff,
+                run_id=run_id,
+                propagate_neighbors=False,
+                neighbor_sp_cutoffs=shard_cutoffs_map,
+            )
+            for own_id in nb_res.touched_owner_shards:
+                if own_id in known_shard_ids:
+                    owner_refresh.setdefault(own_id, set()).update(nb_res.affected_years)
+            _record_gold_commits(nb_id, year, month, nb_res.det_rows, nb_res.grid_rows)
+
+        for own_id, yrs in sorted(owner_refresh.items()):
+            container.gold_harmonization.reconcile_event_owners([own_id], sorted(yrs), run_id)
 
         _render_layer_summary(
             LayerExecutionSummary(

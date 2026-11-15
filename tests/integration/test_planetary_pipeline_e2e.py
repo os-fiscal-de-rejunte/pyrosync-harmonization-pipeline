@@ -37,15 +37,22 @@ from pyrosync.domain.contracts.arrow_schemas import (
     GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
     GOLD_DIM_H3_CELL_ARROW_SCHEMA,
     GOLD_DIM_WEATHER_ARROW_SCHEMA,
+    GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA,
     GOLD_ML_GRID_DAILY_FEATURES_ARROW_SCHEMA,
     GOLD_ML_TRAINING_SAMPLES_ARROW_SCHEMA,
     HOT_GOLD_DIM_H3_CELL_ARROW_SCHEMA,
+    SILVER_FIRMS_ARROW_SCHEMA,
     arrow_schema_to_polars,
 )
 from pyrosync.domain.exceptions import ConfigurationError
-from pyrosync.domain.models.entities import GlobalWorkUnit, SpatialShardSpec
+from pyrosync.domain.models.entities import GlobalWorkUnit, PartitionWatermark, SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SensorFamily, SourceAPI
-from pyrosync.domain.models.value_objects import DateWindow, GeoSpan, IngestionAudit, SpatialTile
+from pyrosync.domain.models.value_objects import (
+    DateWindow,
+    GeoSpan,
+    IngestionAudit,
+    SpatialTile,
+)
 from pyrosync.domain.ports.extractors import DataAvailabilityPort, DataExtractorPort
 from pyrosync.infrastructure.config.container import build_container
 from pyrosync.infrastructure.config.yaml_loader import load_sensors
@@ -890,3 +897,185 @@ async def test_cmr_mod44b_extractor_marks_failed_on_cancelled_error(
         ).fetchone()
     assert row is not None
     assert row[0] == "FAILED"
+
+
+def test_standalone_harmonize_cli_propagates_dirty_neighbor_shards(
+    tmp_path: Path,
+    repo_root: Path,
+) -> None:
+    import h3
+
+    cfg_dir = tmp_path / "cfg"
+    _copy_configs(cfg_dir, repo_root)
+    lake_dir = tmp_path / "lake"
+
+    registry = LandShardRegistry(cache_dir=tmp_path / "land_shards", shard_resolution=1)
+    land_ids = {s.shard_id for s in registry.all_land_shards()}
+    c0 = h3.latlng_to_cell(-8.75, -45.5, 1)
+    nb = next(n for n in h3.grid_ring(c0, 1) if n in land_ids)
+    lat0, lon0 = h3.cell_to_latlng(c0)
+    lat1, lon1 = h3.cell_to_latlng(nb)
+    lo, hi = 0.0, 1.0
+    for _ in range(25):
+        mid = (lo + hi) / 2.0
+        cur = h3.latlng_to_cell(lat0 + mid * (lat1 - lat0), lon0 + mid * (lon1 - lon0), 1)
+        if cur == c0:
+            lo = mid
+        else:
+            hi = mid
+    lat_a, lon_a = lat0 + lo * (lat1 - lat0), lon0 + lo * (lon1 - lon0)
+    lat_b, lon_b = lat0 + hi * (lat1 - lat0), lon0 + hi * (lon1 - lon0)
+    shard_a = h3.latlng_to_cell(lat_a, lon_a, 1)
+    shard_b = h3.latlng_to_cell(lat_b, lon_b, 1)
+    assert shard_a == c0 and shard_b != shard_a and shard_b in land_ids
+
+    silver_repo = AtomicPartitionedParquetRepository(lake_dir / "silver")
+    silver_schema = arrow_schema_to_polars(SILVER_FIRMS_ARROW_SCHEMA)
+    now_ts = datetime(2025, 9, 10, 0, 0, tzinfo=UTC)
+
+    def _det_row(
+        nk: int,
+        sid: str,
+        lat: float,
+        lon: float,
+        acq_dt: datetime,
+        *,
+        tier: str = "SP",
+    ) -> dict[str, Any]:
+        return {
+            "detection_nk": nk,
+            "shard_id": sid,
+            "year": 2025,
+            "month": 9,
+            "acq_date": acq_dt.date(),
+            "acq_datetime_utc": acq_dt,
+            "local_solar_hour": 9.0,
+            "diurnal_window": "MORNING_DAY",
+            "sensor_family": "MODIS",
+            "sensor_code": "MODIS_TERRA",
+            "instrument": "MODIS",
+            "satellite": "Terra",
+            "source_product": f"MODIS_{tier}",
+            "processing_tier": tier,
+            "is_provisional": tier == "NRT",
+            "latitude": lat,
+            "longitude": lon,
+            "h3_cell_sk": h3.str_to_int(h3.latlng_to_cell(lat, lon, 6)),
+            "h3_index_res7": h3.latlng_to_cell(lat, lon, 7),
+            "h3_index_res8": h3.latlng_to_cell(lat, lon, 8),
+            "bright_mir_k": 330.0,
+            "bright_tir_k": 295.0,
+            "scan_km": 1.0,
+            "track_km": 1.0,
+            "pixel_area_km2": 1.0,
+            "est_scan_angle_deg": 0.0,
+            "frp_mw": 25.0,
+            "frp_density_mw_km2": 25.0,
+            "confidence_pct": 90,
+            "confidence_tier": "HIGH",
+            "thermal_anomaly_type": 0,
+            "daynight": "D",
+            "ingestion_id": f"seed-{nk}",
+            "ingested_at_utc": now_ts,
+            "payload_checksum_sha256": f"sha-{nk}",
+        }
+
+    # Pre-seed neighbor shard_b Silver (1 SP + 1 stale NRT at 12:10) & harmonize shard_b first
+    silver_repo.write_partitioned_atomic(
+        pl.DataFrame(
+            [
+                _det_row(201, shard_b, lat_b, lon_b, datetime(2025, 9, 2, 12, 10, tzinfo=UTC)),
+                _det_row(
+                    202, shard_b, lat_b, lon_b, datetime(2025, 9, 2, 12, 10, tzinfo=UTC), tier="NRT"
+                ),
+            ],
+            schema=silver_schema,
+        ).lazy(),
+        "silver_firms_detections",
+        ["shard_id", "year", "month"],
+        SILVER_FIRMS_ARROW_SCHEMA,
+        "seed-b",
+        replace_partitions=True,
+        target_partitions=[(shard_b, 2025, 9)],
+    )
+    checkpoints = SqliteCheckpointStore(lake_dir / "checkpoints" / "pyrosync_state.db")
+
+    checkpoints.upsert_watermark(
+        PartitionWatermark(
+            sensor_family=SensorFamily.MODIS,
+            shard_id=shard_b,
+            sp_finalized_watermark=date(2025, 9, 5),
+            nrt_watermark=date(2025, 9, 5),
+            last_availability_max_sp=date(2025, 9, 10),
+            updated_at_utc=now_ts,
+        )
+    )
+    res_b = _RUNNER.invoke(
+        app,
+        [
+            "harmonize",
+            "--start-date",
+            "2025-09-01",
+            "--end-date",
+            "2025-09-03",
+            "--shard",
+            shard_b,
+            "--data-dir",
+            str(lake_dir),
+            "--config-dir",
+            str(cfg_dir),
+        ],
+    )
+    assert res_b.exit_code == 0, res_b.output
+
+    # Now shard_a receives an earlier (12:00) cross-border hotspot and runs standalone `harmonize`
+    silver_repo.write_partitioned_atomic(
+        pl.DataFrame(
+            [
+                _det_row(101, shard_a, lat_a, lon_a, datetime(2025, 9, 2, 12, 0, tzinfo=UTC)),
+            ],
+            schema=silver_schema,
+        ).lazy(),
+        "silver_firms_detections",
+        ["shard_id", "year", "month"],
+        SILVER_FIRMS_ARROW_SCHEMA,
+        "seed-a",
+        replace_partitions=True,
+        target_partitions=[(shard_a, 2025, 9)],
+    )
+    res_a = _RUNNER.invoke(
+        app,
+        [
+            "harmonize",
+            "--start-date",
+            "2025-09-01",
+            "--end-date",
+            "2025-09-03",
+            "--shard",
+            shard_a,
+            "--data-dir",
+            str(lake_dir),
+            "--config-dir",
+            str(cfg_dir),
+        ],
+    )
+    assert res_a.exit_code == 0, res_a.output
+
+    gold_repo = AtomicPartitionedParquetRepository(lake_dir / "gold")
+    facts = gold_repo.scan(
+        "fact_fire_detections", expected_arrow_schema=GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA
+    ).collect()
+    # Neighbor SP cutoff excluded shard_b's stale NRT duplicate, leaving 2 detections in 1 event
+    assert facts.height == 2
+    event_keys = set(facts["fire_event_key"].to_list())
+    assert len(event_keys) == 1
+    unified_key = next(iter(event_keys))
+    assert unified_key.startswith(f"{shard_a}_20250902_")
+
+    events = gold_repo.scan(
+        "dim_fire_event",
+        filters=pl.col("fire_event_key") != "-1",
+        expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
+    ).collect()
+    assert events["fire_event_key"].to_list() == [unified_key]
+    assert events["detection_count"].item() == 2

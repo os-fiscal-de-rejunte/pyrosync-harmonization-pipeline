@@ -166,7 +166,7 @@ class STDBSCANEventStrategy(FireEventClusteringStrategyPort):
             .lazy()
             .with_columns(
                 pl.col("_prior_key")
-                .sort_by("acq_datetime_utc")
+                .sort_by(["acq_datetime_utc", "_prior_key", "_det_id"])
                 .drop_nulls()
                 .first()
                 .over("_comp_id")
