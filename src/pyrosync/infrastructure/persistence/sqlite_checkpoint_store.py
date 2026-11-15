@@ -11,7 +11,14 @@ from pathlib import Path
 from pyrosync.domain.models.entities import PartitionWatermark
 from pyrosync.domain.models.enums import SensorFamily, SourceAPI, WorkUnitStatus
 from pyrosync.domain.models.value_objects import ShardScope
-from pyrosync.domain.ports.checkpoints import CheckpointStorePort
+from pyrosync.domain.ports.checkpoints import CheckpointStorePort, TileCacheLedgerPort
+
+_LEGACY_V1_TABLES: tuple[str, ...] = (
+    "work_units",
+    "partition_watermarks",
+    "partition_manifests",
+    "appeears_tasks",
+)
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -65,10 +72,35 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_at_utc TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS tile_granules (
+        tile_id TEXT NOT NULL,
+        product TEXT NOT NULL,
+        obs_date TEXT NOT NULL,
+        source_uri TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('PENDING','IN_PROGRESS','COMPLETED','FAILED')),
+        payload_sha256 TEXT,
+        row_count INTEGER NOT NULL DEFAULT 0,
+        updated_at_utc TEXT NOT NULL,
+        PRIMARY KEY (tile_id, product, obs_date)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS continental_appeears_tasks (
+        continent_code TEXT NOT NULL,
+        year INTEGER NOT NULL,
+        product TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        submitted_at_utc TEXT NOT NULL,
+        updated_at_utc TEXT NOT NULL,
+        PRIMARY KEY (continent_code, year, product)
+    )
+    """,
 )
 
 
-class SqliteCheckpointStore(CheckpointStorePort):
+class SqliteCheckpointStore(CheckpointStorePort, TileCacheLedgerPort):
     """SQLite WAL state ledger using explicit BEGIN IMMEDIATE transactions on all mutations."""
 
     def __init__(self, db_path: Path) -> None:
@@ -88,14 +120,26 @@ class SqliteCheckpointStore(CheckpointStorePort):
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("BEGIN IMMEDIATE")
             try:
+                self._migrate_v1_region_id_to_v2_shard_id(conn)
                 for ddl in _SCHEMA_STATEMENTS:
                     conn.execute(ddl)
+                conn.execute("PRAGMA user_version = 2;")
             except BaseException:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
             else:
                 conn.execute("COMMIT")
+
+    @staticmethod
+    def _migrate_v1_region_id_to_v2_shard_id(conn: sqlite3.Connection) -> None:
+        for table_name in _LEGACY_V1_TABLES:
+            rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+            if not rows:
+                continue
+            cols = {str(r["name"]) for r in rows}
+            if "region_id" in cols and "shard_id" not in cols:
+                conn.execute(f"ALTER TABLE {table_name} RENAME COLUMN region_id TO shard_id")
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -322,4 +366,127 @@ class SqliteCheckpointStore(CheckpointStorePort):
                     now_iso,
                     now_iso,
                 ),
+            )
+
+    def has_tile_granule(self, tile_id: str, product: str, obs_date: date) -> bool:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT status FROM tile_granules
+                WHERE tile_id = ? AND product = ? AND obs_date = ?
+                """,
+                (tile_id, product, obs_date.isoformat()),
+            ).fetchone()
+        return bool(row is not None and str(row["status"]) == WorkUnitStatus.COMPLETED.value)
+
+    def claim_tile_granule(
+        self,
+        tile_id: str,
+        product: str,
+        obs_date: date,
+        source_uri: str,
+        status: WorkUnitStatus,
+    ) -> bool:
+        now_iso = datetime.now(UTC).isoformat()
+        obs_iso = obs_date.isoformat()
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                """
+                SELECT status FROM tile_granules
+                WHERE tile_id = ? AND product = ? AND obs_date = ?
+                """,
+                (tile_id, product, obs_iso),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO tile_granules (
+                        tile_id, product, obs_date, source_uri, status,
+                        payload_sha256, row_count, updated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, NULL, 0, ?)
+                    """,
+                    (tile_id, product, obs_iso, source_uri, status.value, now_iso),
+                )
+                return True
+            cur_status = str(existing["status"])
+            if cur_status in (WorkUnitStatus.IN_PROGRESS.value, WorkUnitStatus.COMPLETED.value):
+                return False
+            conn.execute(
+                """
+                UPDATE tile_granules
+                SET source_uri = ?, status = ?, updated_at_utc = ?
+                WHERE tile_id = ? AND product = ? AND obs_date = ?
+                """,
+                (source_uri, status.value, now_iso, tile_id, product, obs_iso),
+            )
+            return True
+
+    def mark_tile_granule_status(
+        self,
+        tile_id: str,
+        product: str,
+        obs_date: date,
+        status: WorkUnitStatus,
+        *,
+        sha256: str | None = None,
+        row_count: int = 0,
+    ) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        obs_iso = obs_date.isoformat()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO tile_granules (
+                    tile_id, product, obs_date, source_uri, status,
+                    payload_sha256, row_count, updated_at_utc
+                ) VALUES (?, ?, ?, '', ?, ?, ?, ?)
+                ON CONFLICT(tile_id, product, obs_date) DO UPDATE SET
+                    status = excluded.status,
+                    payload_sha256 = COALESCE(
+                        excluded.payload_sha256, tile_granules.payload_sha256
+                    ),
+                    row_count = excluded.row_count,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (tile_id, product, obs_iso, status.value, sha256, row_count, now_iso),
+            )
+
+    def get_continental_appeears_task(
+        self,
+        continent_code: str,
+        year: int,
+        product: str,
+    ) -> tuple[str, str] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT task_id, status FROM continental_appeears_tasks
+                WHERE continent_code = ? AND year = ? AND product = ?
+                """,
+                (continent_code, year, product),
+            ).fetchone()
+        return (str(row["task_id"]), str(row["status"])) if row is not None else None
+
+    def save_continental_appeears_task(
+        self,
+        continent_code: str,
+        year: int,
+        product: str,
+        task_id: str,
+        status: str,
+    ) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO continental_appeears_tasks (
+                    continent_code, year, product, task_id, status,
+                    submitted_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(continent_code, year, product) DO UPDATE SET
+                    task_id = excluded.task_id,
+                    status = excluded.status,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (continent_code, year, product, task_id, status, now_iso, now_iso),
             )
