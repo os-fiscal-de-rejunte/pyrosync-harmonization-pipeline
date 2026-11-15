@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import polars as pl
@@ -84,3 +87,15 @@ def shard_polygon_mask(
         )
     mask: NDArray[np.bool_] = finite & bbox_mask
     return mask
+
+
+def atomic_write_parquet(df: pl.DataFrame, target_path: Path) -> None:
+    """Atomically writes a Polars DataFrame as ZSTD Parquet via temp file + os.replace."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f".{target_path.name}.{uuid4().hex[:8]}.tmp")
+    try:
+        df.write_parquet(tmp_path, compression="zstd")
+        os.replace(tmp_path, target_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
