@@ -61,6 +61,20 @@ class ExtractorFactory:
             )
         return extractor
 
+    def create_global_for_product(
+        self,
+        source_api: SourceAPI,
+        product: str,
+    ) -> GlobalBatchExtractorPort:
+        """Resolves a global extractor cleanly by (source_api, product)."""
+        if source_api == SourceAPI.APPEEARS:
+            upper = product.upper()
+            if upper == "COPERNICUS_DEM_90M" and self._dem_extractor is not None:
+                return self._dem_extractor
+            if upper.startswith("MOD44B") and self._mod44b_extractor is not None:
+                return self._mod44b_extractor
+        return self.create_global(source_api)
+
     def create_mod44b(self) -> GlobalBatchExtractorPort:
         """Returns the configured annual MOD44B.061 extractor."""
         if self._mod44b_extractor is None:

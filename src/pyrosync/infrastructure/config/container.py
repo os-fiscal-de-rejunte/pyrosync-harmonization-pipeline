@@ -13,6 +13,7 @@ import httpx
 from pydantic import SecretStr, ValidationError
 
 from pyrosync.application.coordination.async_dispatcher import AsyncDispatcher
+from pyrosync.application.coordination.global_shard_planner import GlobalShardPlanner
 from pyrosync.application.coordination.partition_planner import PartitionPlanner
 from pyrosync.application.coordination.pipeline_runner import PipelineRunner
 from pyrosync.application.coordination.watermark_service import WatermarkService
@@ -31,6 +32,7 @@ from pyrosync.domain.ports.repositories import (
     MedallionDatabaseSinkPort,
     PartitionedParquetRepositoryPort,
 )
+from pyrosync.domain.ports.sharding import ShardRegistryPort
 from pyrosync.domain.ports.transformers import SilverTransformerPort
 from pyrosync.infrastructure.auth.appeears_auth import AppeearsAuthProvider
 from pyrosync.infrastructure.auth.earthdata_auth import EarthdataRedirectAuth
@@ -87,6 +89,7 @@ from pyrosync.infrastructure.persistence.postgres_sink import (
 )
 from pyrosync.infrastructure.persistence.quarantine_sink import QuarantineSink
 from pyrosync.infrastructure.persistence.sqlite_checkpoint_store import SqliteCheckpointStore
+from pyrosync.infrastructure.sharding import LandShardRegistry
 from pyrosync.infrastructure.telemetry.structlog_logger import (
     InMemoryMetricsCollector,
     StructlogTelemetryLogger,
@@ -221,6 +224,8 @@ class PyroSyncContainer:
     db_sink: MedallionDatabaseSinkPort | None
     quarantine_sink: QuarantineSink
     extractor_factory: ExtractorFactory
+    shard_registry: ShardRegistryPort
+    global_planner: GlobalShardPlanner
     watermark_service: WatermarkService
     partition_planner: PartitionPlanner
     dispatcher: AsyncDispatcher
@@ -293,6 +298,21 @@ def build_container(
 
     selected_strategy = spatial_strategy or harmonization.spatial_strategy
     clustering_strategy = _build_clustering_strategy(selected_strategy, harmonization)
+    shard_registry = LandShardRegistry(
+        cache_dir=loaded_settings.data_dir / "reference" / "land_shards",
+        shard_resolution=shards_manifest.shard_resolution,
+        exclude_antarctica=shards_manifest.exclude_antarctica,
+        min_lat=shards_manifest.min_lat,
+        max_lat=shards_manifest.max_lat,
+        coastal_ring_buffer=shards_manifest.coastal_ring_buffer,
+    )
+    global_planner = GlobalShardPlanner(
+        shard_registry=shard_registry,
+        merra2_lag_days=harmonization.merra2_reanalysis_lag_days,
+        cmr_mask_mode=loaded_settings.viirs_mask_mode,
+        land_source=loaded_settings.land_source,
+        mod44b_source=loaded_settings.mod44b_source,
+    )
     try:
         viirs_coeff = harmonization.frp_calibration["VIIRS"]
         modis_coeff = harmonization.frp_calibration["MODIS"]
@@ -396,6 +416,15 @@ def build_container(
         )
         cmr_download_client = ResilientHttpClient(
             earthdata_http_client,
+            rate_limiter=TokenBucketRateLimiter(
+                capacity=8.0, refill_rate_per_sec=4.0, sleep_fn=sleep_fn
+            ),
+            max_concurrency=min(4, max_http),
+            max_attempts=6,
+            sleep_fn=sleep_fn,
+        )
+        public_download_client = ResilientHttpClient(
+            base_http_client,
             rate_limiter=TokenBucketRateLimiter(
                 capacity=8.0, refill_rate_per_sec=4.0, sleep_fn=sleep_fn
             ),
@@ -530,9 +559,14 @@ def build_container(
             )
 
         if loaded_settings.land_source in {"mpc_cog", "cmr_sinusoidal"}:
+            land_http_client = (
+                public_download_client
+                if loaded_settings.land_source == "mpc_cog"
+                else cmr_download_client
+            )
             global_extractors_list.append(
                 GlobalLandStacExtractor(
-                    cmr_download_client,
+                    land_http_client,
                     raw_blob_store,
                     checkpoint_store,
                     lut_store,
@@ -578,6 +612,12 @@ def build_container(
             api: extractor_factory.create_global(api)
             for api in extractor_factory.supported_global_apis()
         }
+        global_product_extractors = {
+            (SourceAPI.APPEEARS, product): extractor_factory.create_global_for_product(
+                SourceAPI.APPEEARS, product
+            )
+            for product in ("COPERNICUS_DEM_90M", "MOD44B.061")
+        }
 
         tile_resolver = SinusoidalTileResolver()
         partition_planner = PartitionPlanner(
@@ -603,6 +643,8 @@ def build_container(
             shards=shards,
             sensors=sensors,
             global_extractors=global_extractors_map,
+            global_extractors_by_product=global_product_extractors,
+            global_planner=global_planner,
         )
 
         silver_transformers: dict[str, SilverTransformerPort] = {
@@ -694,6 +736,8 @@ def build_container(
             db_sink=db_sink,
             quarantine_sink=quarantine_sink,
             extractor_factory=extractor_factory,
+            shard_registry=shard_registry,
+            global_planner=global_planner,
             watermark_service=watermark_service,
             partition_planner=partition_planner,
             dispatcher=dispatcher,

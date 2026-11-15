@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import cast
 
@@ -10,8 +11,17 @@ import polars as pl
 import polars_h3 as plh3
 
 from pyrosync.domain.models.entities import AoiPresetSpec, SpatialShardSpec
-from pyrosync.domain.models.value_objects import GeoSpan
+from pyrosync.domain.models.value_objects import BoundingBox, GeoSpan
 from pyrosync.domain.policies.spatial_poly import geojson_or_bbox_to_h3_poly
+
+CONTINENTAL_BBOXES: dict[str, BoundingBox] = {
+    "NA": BoundingBox(-180.0, 5.0, -12.0, 84.0),
+    "SA": BoundingBox(-82.0, -56.0, -34.0, 13.0),
+    "EU": BoundingBox(-25.0, 34.0, 45.0, 83.0),
+    "AF": BoundingBox(-18.0, -36.0, 52.0, 38.0),
+    "AS": BoundingBox(45.0, 5.0, 180.0, 83.0),
+    "OC": BoundingBox(110.0, -48.0, 180.0, -5.0),
+}
 
 
 def resolve_shard_id_expr(lat_col: str, lon_col: str, shard_res: int = 1) -> pl.Expr:
@@ -113,3 +123,32 @@ def shards_from_aoi_presets(
                 )
             )
     return tuple(specs)
+
+
+def dem_degree_buckets_for_shards(
+    shards: Sequence[SpatialShardSpec],
+    *,
+    batch_size: int = 36,
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Deduplicates 1x1 deg DEM tiles across shards and groups into compact tile_id batches."""
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    coord_shards: dict[tuple[int, int], set[str]] = {}
+    for shard in shards:
+        for box in shard.span.split_antimeridian():
+            lat_lo = max(-85, math.floor(box.south))
+            lat_hi = min(84, math.ceil(box.north) - 1)
+            lon_lo = max(-180, math.floor(box.west))
+            lon_hi = min(179, math.ceil(box.east) - 1)
+            for s_lat in range(lat_lo, lat_hi + 1):
+                for w_lon in range(lon_lo, lon_hi + 1):
+                    norm_lon = ((w_lon + 180) % 360) - 180
+                    coord_shards.setdefault((s_lat, norm_lon), set()).add(shard.shard_id)
+    sorted_coords = sorted(coord_shards)
+    batches: list[tuple[str, tuple[str, ...]]] = []
+    for idx in range(0, len(sorted_coords), batch_size):
+        chunk = sorted_coords[idx : idx + batch_size]
+        tile_spec = ";".join(f"{lat},{lon}" for lat, lon in chunk)
+        covered_shards = tuple(sorted({sid for coord in chunk for sid in coord_shards[coord]}))
+        batches.append((tile_spec, covered_shards))
+    return tuple(batches)

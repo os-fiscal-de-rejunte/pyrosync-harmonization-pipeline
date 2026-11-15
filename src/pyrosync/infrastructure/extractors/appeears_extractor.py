@@ -24,6 +24,7 @@ from pyrosync.domain.models.value_objects import (
     IngestionAudit,
     SpatialTile,
 )
+from pyrosync.domain.policies.global_sharding import CONTINENTAL_BBOXES as CONTINENTAL_BBOXES
 from pyrosync.domain.ports.auth import AuthProviderPort
 from pyrosync.domain.ports.checkpoints import CheckpointStorePort, TileCacheLedgerPort
 from pyrosync.domain.ports.extractors import DataExtractorPort, GlobalBatchExtractorPort
@@ -42,14 +43,6 @@ _DEFAULT_LAYERS_BY_PRODUCT: dict[str, tuple[str, ...]] = {
     "NASADEM_HGT.001": ("NASADEM_HGT",),
 }
 _TERMINAL_FAILURE_STATUSES = frozenset({"error", "expired", "failed"})
-CONTINENTAL_BBOXES: dict[str, BoundingBox] = {
-    "NA": BoundingBox(-170.0, 5.0, -50.0, 84.0),
-    "SA": BoundingBox(-82.0, -56.0, -34.0, 13.0),
-    "EU": BoundingBox(-25.0, 34.0, 45.0, 72.0),
-    "AF": BoundingBox(-18.0, -36.0, 52.0, 38.0),
-    "AS": BoundingBox(45.0, 5.0, 180.0, 78.0),
-    "OC": BoundingBox(110.0, -48.0, 180.0, -10.0),
-}
 _T = TypeVar("_T")
 
 

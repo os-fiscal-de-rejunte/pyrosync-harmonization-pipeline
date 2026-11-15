@@ -103,6 +103,7 @@ def _replace_predicate(
     tier: ProcessingTier,
     sensors: Sequence[SensorSpec],
     target_shards: Sequence[str] = (),
+    tile_id: str | None = None,
 ) -> pl.Expr:
     obs_date_expr = _bronze_obs_date_expr(dataset_name)
     in_window = (obs_date_expr >= pl.lit(window_start, dtype=pl.Date)) & (
@@ -110,6 +111,10 @@ def _replace_predicate(
     )
     if target_shards:
         in_window = in_window & pl.col("shard_id").is_in(list(target_shards))
+    if dataset_name == "bronze_compact_mask_cells":
+        norm_tile = tile_id.strip().lower() if tile_id else ""
+        if norm_tile and not norm_tile.startswith("global"):
+            in_window = in_window & (pl.col("tile_id") == norm_tile)
     if dataset_name == "bronze_firms_hotspots":
         if tier == ProcessingTier.SP:
             products: set[str] = {product}
@@ -123,6 +128,67 @@ def _replace_predicate(
             (pl.col("product_id") == product) | (pl.col("source_product") == product)
         )
     return in_window & (pl.col("source_product") == product)
+
+
+_APPEEARS_NATURAL_KEY: tuple[str, ...] = (
+    "shard_id",
+    "year",
+    "h3_cell_sk",
+    "obs_date",
+    "product_id",
+    "layer_name",
+)
+
+
+def _collect_unit_obs_bounds(
+    new_lf: pl.LazyFrame,
+    dataset_name: str,
+) -> tuple[dict[str, tuple[date, date]], dict[tuple[str, str], tuple[date, date]]]:
+    has_tile = dataset_name == "bronze_compact_mask_cells"
+    group_cols = ["source_product", "tile_id"] if has_tile else ["source_product"]
+    bounds_df = (
+        new_lf.with_columns(_bronze_obs_date_expr(dataset_name).alias("_obs_dt"))
+        .group_by(group_cols)
+        .agg(
+            pl.col("_obs_dt").min().alias("_min_dt"),
+            pl.col("_obs_dt").max().alias("_max_dt"),
+        )
+        .collect(engine="streaming")
+    )
+    prod_bounds: dict[str, tuple[date, date]] = {}
+    tile_bounds: dict[tuple[str, str], tuple[date, date]] = {}
+    for row in bounds_df.iter_rows(named=True):
+        lo, hi = row["_min_dt"], row["_max_dt"]
+        if not isinstance(lo, date) or not isinstance(hi, date):
+            continue
+        prod = str(row["source_product"])
+        if prod in prod_bounds:
+            prev_lo, prev_hi = prod_bounds[prod]
+            prod_bounds[prod] = (min(prev_lo, lo), max(prev_hi, hi))
+        else:
+            prod_bounds[prod] = (lo, hi)
+        if has_tile:
+            tile_bounds[(prod, str(row["tile_id"]).strip().lower())] = (lo, hi)
+    return prod_bounds, tile_bounds
+
+
+def _resolved_unit_window(
+    unit: GlobalWorkUnit,
+    prod_bounds: Mapping[str, tuple[date, date]],
+    tile_bounds: Mapping[tuple[str, str], tuple[date, date]],
+) -> tuple[date, date]:
+    norm_tile = (unit.tile_id or "").strip().lower()
+    if (
+        norm_tile
+        and not norm_tile.startswith("global")
+        and (unit.product, norm_tile) in tile_bounds
+    ):
+        lo, hi = tile_bounds[(unit.product, norm_tile)]
+    elif unit.product in prod_bounds:
+        lo, hi = prod_bounds[unit.product]
+    else:
+        return unit.window.start, unit.window.end
+    return min(unit.window.start, lo), max(unit.window.end, hi)
 
 
 def _replace_predicate_for_unit(
@@ -157,10 +223,19 @@ class BronzeIngestionUseCase:
         sensors: Sequence[SensorSpec],
         *,
         global_extractors: Mapping[SourceAPI, GlobalBatchExtractorPort] | None = None,
+        global_extractors_by_product: (
+            Mapping[tuple[SourceAPI, str], GlobalBatchExtractorPort] | None
+        ) = None,
         global_planner: GlobalShardPlanner | None = None,
     ) -> None:
         self._extractors = dict(extractors)
         self._global_extractors = dict(global_extractors) if global_extractors else {}
+        self._global_extractors_by_product: dict[
+            tuple[SourceAPI, str], GlobalBatchExtractorPort
+        ] = {
+            (api, product.upper()): ext
+            for (api, product), ext in (global_extractors_by_product or {}).items()
+        }
         self._global_planner = global_planner
         self._bronze = bronze_repo
         self._checkpoints = checkpoint_store
@@ -181,6 +256,30 @@ class BronzeIngestionUseCase:
                 raise ConfigurationError(f"Unknown shard_id requested: {sid!r}")
             selected.append(self._shards_by_id[sid])
         return selected
+
+    def _select_global_shards(self, shard_ids: Sequence[str]) -> list[SpatialShardSpec]:
+        assert self._global_planner is not None
+        registry = self._global_planner.registry
+        if not shard_ids:
+            all_reg = list(registry.all_land_shards())
+            return all_reg if all_reg else list(self._shards_by_id.values())
+        selected: list[SpatialShardSpec] = []
+        for sid in shard_ids:
+            spec = self._shards_by_id.get(sid)
+            selected.append(spec if spec is not None else registry.get_shard(sid))
+        return selected
+
+    def _resolve_global_extractor(
+        self,
+        source_api: SourceAPI,
+        product: str,
+    ) -> GlobalBatchExtractorPort | None:
+        norm = product.strip().upper()
+        return (
+            self._global_extractors_by_product.get((source_api, norm))
+            or self._global_extractors_by_product.get((source_api, norm.split(".", 1)[0]))
+            or self._global_extractors.get(source_api)
+        )
 
     async def execute(
         self,
@@ -392,12 +491,15 @@ class BronzeIngestionUseCase:
             )
         t0 = time.perf_counter()
         run_id = request.run_id or f"bronze-global-{uuid4().hex[:12]}"
-        shards = self._select_shards(request.shard_ids)
+        shards = self._select_global_shards(request.shard_ids)
         target_shard_ids = tuple(s.shard_id for s in shards)
+        available_apis = set(self._global_extractors.keys()) | {
+            api for api, _ in self._global_extractors_by_product
+        }
         enabled_apis = (
-            tuple(api for api in request.source_apis if api in self._global_extractors)
+            tuple(api for api in request.source_apis if api in available_apis)
             if request.source_apis
-            else tuple(self._global_extractors.keys())
+            else tuple(sorted(available_apis, key=lambda api: api.value))
         )
         if not enabled_apis:
             return LayerExecutionSummary(
@@ -430,7 +532,11 @@ class BronzeIngestionUseCase:
             units_to_run.append(unit)
 
         async def _extract_global(unit: GlobalWorkUnit) -> tuple[pl.LazyFrame, IngestionAudit]:
-            extractor = self._global_extractors[unit.source_api]
+            extractor = self._resolve_global_extractor(unit.source_api, unit.product)
+            if extractor is None:
+                raise ConfigurationError(
+                    f"No global extractor registered for {unit.source_api.value}:{unit.product}"
+                )
             return await extractor.extract_global_batch(unit=unit, run_id=run_id)
 
         outcomes = await self._dispatcher.dispatch_global_units(
@@ -477,53 +583,66 @@ class BronzeIngestionUseCase:
                 tuple(row) for row in touched_df.iter_rows()
             }
 
-            replace_preds = [
-                _replace_predicate(
-                    dataset_name,
-                    window_start=u.window.start,
-                    window_end=u.window.end,
-                    product=u.product,
-                    tier=u.tier,
-                    sensors=self._sensors,
-                    target_shards=u.target_shards,
-                )
-                for u, _ in succeeded_entries
-            ]
-
-            # Include pre-existing SP target shard-months so empty SP clears superseded NRT rows.
-            sp_units = [u for u, _ in succeeded_entries if u.tier == ProcessingTier.SP]
-            if sp_units:
-                sp_candidates: set[tuple[str | int, ...]] = set()
-                for u in sp_units:
-                    months = iter_month_windows(u.window.start, u.window.end)
-                    for sid in u.target_shards or target_shard_ids:
-                        for yr, mo, _ in months:
-                            sp_candidates.add((sid, yr, mo) if len(part_cols) == 3 else (sid, yr))
-                sp_only_preds = [
+            if dataset_name == "bronze_appeears_rasters":
+                prod_bounds: dict[str, tuple[date, date]] = {}
+                tile_bounds: dict[tuple[str, str], tuple[date, date]] = {}
+                replace_preds: list[pl.Expr] = []
+            else:
+                prod_bounds, tile_bounds = _collect_unit_obs_bounds(new_lf, dataset_name)
+                replace_preds = [
                     _replace_predicate(
                         dataset_name,
-                        window_start=u.window.start,
-                        window_end=u.window.end,
+                        window_start=w_start,
+                        window_end=w_end,
                         product=u.product,
                         tier=u.tier,
                         sensors=self._sensors,
                         target_shards=u.target_shards,
+                        tile_id=u.tile_id,
                     )
-                    for u in sp_units
+                    for u, _ in succeeded_entries
+                    for w_start, w_end in [_resolved_unit_window(u, prod_bounds, tile_bounds)]
                 ]
-                sp_hit_df = (
-                    self._bronze.scan_partitions(
-                        dataset_name,
-                        partition_cols=part_cols,
-                        partitions=sorted(sp_candidates),
-                        expected_arrow_schema=schema,
+
+                # Scan existing SP candidate shard-months so empty SP clears superseded NRT rows.
+                sp_units = [u for u, _ in succeeded_entries if u.tier == ProcessingTier.SP]
+                if sp_units:
+                    sp_candidates: set[tuple[str | int, ...]] = set()
+                    for u in sp_units:
+                        w_start, w_end = _resolved_unit_window(u, prod_bounds, tile_bounds)
+                        months = iter_month_windows(w_start, w_end)
+                        for sid in u.target_shards or target_shard_ids:
+                            for yr, mo, _ in months:
+                                sp_candidates.add(
+                                    (sid, yr, mo) if len(part_cols) == 3 else (sid, yr)
+                                )
+                    sp_only_preds = [
+                        _replace_predicate(
+                            dataset_name,
+                            window_start=w_start,
+                            window_end=w_end,
+                            product=u.product,
+                            tier=u.tier,
+                            sensors=self._sensors,
+                            target_shards=u.target_shards,
+                            tile_id=u.tile_id,
+                        )
+                        for u in sp_units
+                        for w_start, w_end in [_resolved_unit_window(u, prod_bounds, tile_bounds)]
+                    ]
+                    sp_hit_df = (
+                        self._bronze.scan_partitions(
+                            dataset_name,
+                            partition_cols=part_cols,
+                            partitions=sorted(sp_candidates),
+                            expected_arrow_schema=schema,
+                        )
+                        .filter(pl.any_horizontal(sp_only_preds).fill_null(False))
+                        .select(list(part_cols))
+                        .unique()
+                        .collect(engine="streaming")
                     )
-                    .filter(pl.any_horizontal(sp_only_preds).fill_null(False))
-                    .select(list(part_cols))
-                    .unique()
-                    .collect(engine="streaming")
-                )
-                touched_parts.update(tuple(row) for row in sp_hit_df.iter_rows())
+                    touched_parts.update(tuple(row) for row in sp_hit_df.iter_rows())
 
             if not touched_parts:
                 continue
@@ -535,7 +654,20 @@ class BronzeIngestionUseCase:
                 partitions=sorted_parts,
                 expected_arrow_schema=schema,
             )
-            preserved_lf = existing_lf.filter(~pl.any_horizontal(replace_preds).fill_null(False))
+            if dataset_name == "bronze_appeears_rasters":
+                if touched_df.is_empty():
+                    preserved_lf = existing_lf
+                else:
+                    anti_keys = new_lf.select(list(_APPEEARS_NATURAL_KEY)).unique()
+                    preserved_lf = existing_lf.join(
+                        anti_keys,
+                        on=list(_APPEEARS_NATURAL_KEY),
+                        how="anti",
+                    )
+            else:
+                preserved_lf = existing_lf.filter(
+                    ~pl.any_horizontal(replace_preds).fill_null(False)
+                )
             has_preserved = not preserved_lf.limit(1).collect(engine="streaming").is_empty()
             combined_lf = (
                 pl.concat([preserved_lf, new_lf], how="vertical_relaxed")
@@ -543,9 +675,17 @@ class BronzeIngestionUseCase:
                 else new_lf
             )
 
-            counts_df = (
+            obs_date_expr = _bronze_obs_date_expr(dataset_name)
+            stats_df = (
                 combined_lf.group_by(list(part_cols))
-                .agg(pl.len().alias("_rows"))
+                .agg(
+                    pl.len().alias("_rows"),
+                    (pl.col("processing_tier") != pl.lit(ProcessingTier.SP.value))
+                    .any()
+                    .alias("_has_non_sp"),
+                    obs_date_expr.min().alias("_min_dt"),
+                    obs_date_expr.max().alias("_max_dt"),
+                )
                 .collect(engine="streaming")
             )
             rows_written = self._bronze.write_partitioned_atomic(
@@ -563,16 +703,34 @@ class BronzeIngestionUseCase:
                 sorted(res[1].payload_checksum_sha256 for _, res in succeeded_entries)
             )
             manifest_hash = hashlib.sha256(checksum_seed.encode("utf-8")).hexdigest()
-            counts_by_part: dict[tuple[str | int, ...], int] = {
-                tuple(row[: len(part_cols)]): int(row[len(part_cols)])
-                for row in counts_df.iter_rows()
+            stats_by_part: dict[
+                tuple[str | int, ...], tuple[int, bool, date | None, date | None]
+            ] = {
+                tuple(row[: len(part_cols)]): (
+                    int(row[len(part_cols)]),
+                    bool(row[len(part_cols) + 1]),
+                    row[len(part_cols) + 2] if isinstance(row[len(part_cols) + 2], date) else None,
+                    row[len(part_cols) + 3] if isinstance(row[len(part_cols) + 3], date) else None,
+                )
+                for row in stats_df.iter_rows()
             }
             for pt in sorted_parts:
-                part_rows = counts_by_part.get(pt, 0)
+                part_rows, has_non_sp, obs_min, obs_max = stats_by_part.get(
+                    pt, (0, True, None, None)
+                )
                 scope = (
                     ShardScope(shard_id=str(pt[0]), year=int(pt[1]), month=int(pt[2]))
                     if len(pt) >= 3
                     else ShardScope(shard_id=str(pt[0]), year=int(pt[1]), month=1)
+                )
+                is_sp_fin = self._is_global_partition_sp_finalized(
+                    dataset_name=dataset_name,
+                    scope=scope,
+                    entries=entries,
+                    has_non_sp=has_non_sp,
+                    obs_min=obs_min,
+                    obs_max=obs_max,
+                    sp_cutoffs=sp_cutoffs,
                 )
                 self._checkpoints.record_partition_manifest(
                     layer="bronze",
@@ -580,7 +738,7 @@ class BronzeIngestionUseCase:
                     scope=scope,
                     manifest_hash=manifest_hash,
                     row_count=part_rows,
-                    is_sp_finalized=False,
+                    is_sp_finalized=is_sp_fin,
                 )
                 self._metrics.increment(
                     "bronze.rows_written",
@@ -595,7 +753,7 @@ class BronzeIngestionUseCase:
                             f"{col}={val}" for col, val in zip(part_cols, pt, strict=True)
                         ),
                         rows_written=part_rows,
-                        is_sp_finalized=False,
+                        is_sp_finalized=is_sp_fin,
                     )
                 )
 
@@ -722,10 +880,68 @@ class BronzeIngestionUseCase:
             return [sp_cutoffs.get(SensorFamily.MODIS, date(1970, 1, 1))]
         if dataset_name == "bronze_cmr_viirs_granules":
             return [sp_cutoffs.get(SensorFamily.VIIRS, date(1970, 1, 1))]
-        if dataset_name == "bronze_firms_hotspots":
+        if dataset_name in ("bronze_firms_hotspots", "bronze_compact_mask_cells"):
             fams = sorted({s.sensor_family for s in self._sensors}, key=lambda f: f.value)
             return [sp_cutoffs.get(fam, date(1970, 1, 1)) for fam in fams] or [date(1970, 1, 1)]
         return []
+
+    def _is_global_partition_sp_finalized(
+        self,
+        *,
+        dataset_name: str,
+        scope: ShardScope,
+        entries: Sequence[
+            tuple[GlobalWorkUnit, tuple[pl.LazyFrame, IngestionAudit] | None, str | None]
+        ],
+        has_non_sp: bool,
+        obs_min: date | None,
+        obs_max: date | None,
+        sp_cutoffs: Mapping[SensorFamily, date],
+    ) -> bool:
+        if dataset_name == "bronze_appeears_rasters":
+            matching_year = [
+                (u, res, err)
+                for u, res, err in entries
+                if (not u.target_shards or scope.shard_id in u.target_shards)
+                and u.window.start.year <= scope.year <= u.window.end.year
+            ]
+            return (
+                scope.year == 2000
+                and bool(matching_year)
+                and all(err is None for _, _, err in matching_year)
+            )
+
+        cutoffs = self._relevant_sp_cutoffs(dataset_name, sp_cutoffs)
+        if not cutoffs or has_non_sp:
+            return False
+        _, last_dom = calendar.monthrange(scope.year, scope.month)
+        month_start = date(scope.year, scope.month, 1)
+        month_end = date(scope.year, scope.month, last_dom)
+        if month_end > min(cutoffs):
+            return False
+
+        matching_entries = [
+            (u, res, err)
+            for u, res, err in entries
+            if (not u.target_shards or scope.shard_id in u.target_shards)
+            and u.window.start <= month_end
+            and u.window.end >= month_start
+        ]
+        if not matching_entries or any(
+            err is not None or u.tier != ProcessingTier.SP for u, _, err in matching_entries
+        ):
+            return False
+
+        min_unit_start = min(u.window.start for u, _, _ in matching_entries)
+        max_unit_end = max(u.window.end for u, _, _ in matching_entries)
+        if min_unit_start <= month_start and max_unit_end >= month_end:
+            return True
+        if obs_min is not None and obs_max is not None:
+            return (
+                min(min_unit_start, obs_min) <= month_start
+                and max(max_unit_end, obs_max) >= month_end
+            )
+        return False
 
     def _is_partition_sp_finalized(
         self,

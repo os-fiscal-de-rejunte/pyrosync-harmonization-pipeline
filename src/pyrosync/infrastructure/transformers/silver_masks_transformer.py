@@ -114,7 +114,11 @@ class SilverMasksTransformer(SilverTransformerPort):
             .otherwise(pl.lit("VIIRS"))
             .alias("sensor_family")
         )
-        aggregated = with_family.group_by(_GROUP_COLS).agg(
+        dedup_cols = list(_GROUP_COLS)
+        if "tile_id" in with_family.collect_schema():
+            dedup_cols.append("tile_id")
+        deduped = with_family.sort("ingested_at_utc").unique(subset=dedup_cols, keep="last")
+        aggregated = deduped.group_by(_GROUP_COLS).agg(
             [
                 pl.col("clear_land_px").sum().cast(pl.UInt32).alias("clear_land_px"),
                 pl.col("fire_px").sum().cast(pl.UInt32).alias("fire_px"),

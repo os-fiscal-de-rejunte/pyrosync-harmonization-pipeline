@@ -16,6 +16,10 @@ from pyrosync.application.dto.partition_plan import GlobalExecutionPlan
 from pyrosync.domain.models.entities import GlobalWorkUnit, SensorSpec
 from pyrosync.domain.models.enums import ProcessingTier, SensorFamily, SourceAPI
 from pyrosync.domain.models.value_objects import DateWindow, GeoSpan
+from pyrosync.domain.policies.global_sharding import (
+    CONTINENTAL_BBOXES,
+    dem_degree_buckets_for_shards,
+)
 from pyrosync.domain.ports.sharding import ShardRegistryPort
 
 GLOBAL_LON_BANDS: dict[str, GeoSpan] = {
@@ -54,19 +58,32 @@ class GlobalShardPlanner:
         merra2_lag_days: int = 3,
         cmr_mask_mode: Literal["gridded_1km", "swath_375m"] = "gridded_1km",
         static_24h_nrt: bool = False,
+        land_source: Literal["mpc_cog", "cmr_sinusoidal", "appeears"] = "mpc_cog",
+        mod44b_source: Literal["appeears_annual", "cmr_hdf4"] = "appeears_annual",
+        dem_batch_size: int = 36,
         appeears_products: tuple[str, ...] = ("MCD12Q1.061", "MOD13Q1.061", "MOD44B.061"),
     ) -> None:
         if not 1 <= firms_band_days <= 5:
             raise ValueError(f"firms_band_days must be between 1 and 5, got {firms_band_days}")
         if power_chunk_days < 1:
             raise ValueError(f"power_chunk_days must be >= 1, got {power_chunk_days}")
+        if dem_batch_size < 1:
+            raise ValueError(f"dem_batch_size must be >= 1, got {dem_batch_size}")
         self._registry = shard_registry
         self._firms_band_days = firms_band_days
         self._power_chunk_days = power_chunk_days
         self._merra2_lag_days = merra2_lag_days
         self._cmr_mask_mode = cmr_mask_mode
         self._static_24h_nrt = static_24h_nrt
+        self._land_source = land_source
+        self._mod44b_source = mod44b_source
+        self._dem_batch_size = dem_batch_size
         self._appeears_products = appeears_products
+
+    @property
+    def registry(self) -> ShardRegistryPort:
+        """Returns the backing ShardRegistryPort used by this global planner."""
+        return self._registry
 
     def build_plan(
         self,
@@ -320,58 +337,111 @@ class GlobalShardPlanner:
                         )
         return units
 
+    def _tile_targets(self, target_shards: tuple[str, ...]) -> list[tuple[str, tuple[str, ...]]]:
+        target_set = set(target_shards)
+        targets: list[tuple[str, tuple[str, ...]]] = []
+        for tile_id in self._registry.tiles_for_shards(target_shards):
+            shards_for_tile = tuple(
+                sorted(s for s in self._registry.shards_for_tile(tile_id) if s in target_set)
+            )
+            if shards_for_tile:
+                targets.append((tile_id, shards_for_tile))
+        return targets
+
+    def _continent_targets(
+        self, target_shards: tuple[str, ...]
+    ) -> list[tuple[str, tuple[str, ...]]]:
+        target_set = set(target_shards)
+        targets: list[tuple[str, tuple[str, ...]]] = []
+        for cont_code, bbox in CONTINENTAL_BBOXES.items():
+            span = GeoSpan(west=bbox.west, south=bbox.south, east=bbox.east, north=bbox.north)
+            matched = tuple(
+                sorted(
+                    s.shard_id
+                    for s in self._registry.shards_for_bbox(span)
+                    if s.shard_id in target_set
+                )
+            )
+            if matched:
+                targets.append((cont_code, matched))
+        return targets
+
     def _plan_static_land_batches(
         self,
         target_shards: tuple[str, ...],
         start_date: date,
         end_date: date,
     ) -> list[GlobalWorkUnit]:
-        dem_win = DateWindow(date(2000, 2, 11), date(2000, 2, 20))
-        units: list[GlobalWorkUnit] = [
-            GlobalWorkUnit(
-                unit_id=_global_unit_id(
-                    SourceAPI.APPEEARS,
-                    "NASADEM_HGT.001",
-                    ProcessingTier.STATIC,
-                    dem_win,
-                    "global_dem",
-                    target_shards,
-                ),
-                source_api=SourceAPI.APPEEARS,
-                product="NASADEM_HGT.001",
-                tier=ProcessingTier.STATIC,
-                window=dem_win,
-                tile_id="global_dem",
-                target_shards=target_shards,
+        dem_win = DateWindow(date(2000, 2, 11), date(2000, 2, 11))
+        shard_specs = [self._registry.get_shard(sid) for sid in target_shards]
+        units: list[GlobalWorkUnit] = []
+        for tile_spec, dem_shards in dem_degree_buckets_for_shards(
+            shard_specs, batch_size=self._dem_batch_size
+        ):
+            units.append(
+                GlobalWorkUnit(
+                    unit_id=_global_unit_id(
+                        SourceAPI.APPEEARS,
+                        "COPERNICUS_DEM_90M",
+                        ProcessingTier.STATIC,
+                        dem_win,
+                        tile_spec,
+                        dem_shards,
+                    ),
+                    source_api=SourceAPI.APPEEARS,
+                    product="COPERNICUS_DEM_90M",
+                    tier=ProcessingTier.STATIC,
+                    window=dem_win,
+                    tile_id=tile_spec,
+                    target_shards=dem_shards,
+                )
             )
-        ]
+
+        sinusoidal_targets = self._tile_targets(target_shards)
+        continental_targets = self._continent_targets(target_shards)
         for year in range(start_date.year, end_date.year + 1):
             for product in self._appeears_products:
                 base_id = product.upper().split(".", 1)[0]
-                if base_id == "MCD12Q1":
+                if base_id in ("MCD12Q1", "MOD12Q1"):
                     win = DateWindow(date(year, 1, 1), date(year, 1, 1))
+                    routed_targets = (
+                        continental_targets
+                        if self._land_source == "appeears"
+                        else sinusoidal_targets
+                    )
                 elif base_id == "MOD44B":
                     win = DateWindow(date(year, 1, 1), date(year, 12, 31))
+                    routed_targets = (
+                        sinusoidal_targets
+                        if self._mod44b_source == "cmr_hdf4"
+                        else continental_targets
+                    )
                 else:
                     win = DateWindow(
                         max(start_date, date(year, 1, 1)), min(end_date, date(year, 12, 31))
                     )
-                units.append(
-                    GlobalWorkUnit(
-                        unit_id=_global_unit_id(
-                            SourceAPI.APPEEARS,
-                            product,
-                            ProcessingTier.STATIC,
-                            win,
-                            "global_land",
-                            target_shards,
-                        ),
-                        source_api=SourceAPI.APPEEARS,
-                        product=product,
-                        tier=ProcessingTier.STATIC,
-                        window=win,
-                        tile_id="global_land",
-                        target_shards=target_shards,
+                    routed_targets = (
+                        continental_targets
+                        if self._land_source == "appeears"
+                        else sinusoidal_targets
                     )
-                )
+                for zone_id, zone_shards in routed_targets:
+                    units.append(
+                        GlobalWorkUnit(
+                            unit_id=_global_unit_id(
+                                SourceAPI.APPEEARS,
+                                product,
+                                ProcessingTier.STATIC,
+                                win,
+                                zone_id,
+                                zone_shards,
+                            ),
+                            source_api=SourceAPI.APPEEARS,
+                            product=product,
+                            tier=ProcessingTier.STATIC,
+                            window=win,
+                            tile_id=zone_id,
+                            target_shards=zone_shards,
+                        )
+                    )
         return units
