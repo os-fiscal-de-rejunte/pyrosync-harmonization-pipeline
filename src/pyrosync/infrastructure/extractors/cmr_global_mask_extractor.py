@@ -332,7 +332,7 @@ class CmrGlobalMaskExtractor(GlobalBatchExtractorPort):
                     row_count = int(decoded.select(pl.len()).collect(engine="streaming").item())
                     batch.stage_completed(item_date, sha, row_count)
                     lfs.append(decoded)
-            except Exception:
+            except BaseException:
                 batch.fail_all()
                 raise
         batch.commit_all()
@@ -429,7 +429,7 @@ class CmrGlobalMaskExtractor(GlobalBatchExtractorPort):
                     row_count = int(decoded.select(pl.len()).collect(engine="streaming").item())
                     batch.stage_completed(obs_date, sha, row_count)
                     lfs.append(decoded)
-            except Exception:
+            except BaseException:
                 batch.fail_all()
                 raise
         batch.commit_all()

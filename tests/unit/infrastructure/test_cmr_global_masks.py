@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from contextlib import closing
@@ -651,3 +652,93 @@ async def test_cmr_global_mask_defers_ledger_commits_until_unit_succeeds(
             assert {date(2025, 9, 1), date(2025, 9, 9)}.issubset(obs_dates)
             assert checkpoints.has_tile_granule("h13v09", "MOD14A1", date(2025, 9, 1))
             assert checkpoints.has_tile_granule("h13v09", "MOD14A1", date(2025, 9, 9))
+
+
+@pytest.mark.asyncio
+async def test_cmr_global_mask_cancellation_marks_claimed_granules_failed(
+    tmp_path: Path,
+) -> None:
+    checkpoints = SqliteCheckpointStore(tmp_path / "state.db")
+    blob_store = RawBlobStore(tmp_path / "raw_blobs")
+    lut_store = SinusoidalH3LutStore(tmp_path / "luts")
+    modis_decoder = ModisMaskDecoder(lut_store, grid_resolution=6)
+    viirs_decoder = Hdf5ViirsDecoder()
+    limiter = TokenBucketRateLimiter(
+        capacity=5000.0, refill_rate_per_sec=100.0, sleep_fn=_instant_sleep
+    )
+
+    cog_bytes = _write_sinu_multiband_tif(
+        tmp_path / "cancel_fire.tif", np.full((8, 24, 24), 5, dtype=np.uint8)
+    ).read_bytes()
+    second_started = asyncio.Event()
+
+    async def _stall_second(_request: httpx.Request) -> httpx.Response:
+        second_started.set()
+        await asyncio.sleep(10.0)
+        return httpx.Response(200, content=cog_bytes)
+
+    def _fake_stac(_q: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": "MOD14A1.A2025244.h13v09.061",
+                "properties": {"datetime": "2025-09-01T00:00:00Z"},
+                "assets": {"FireMask": {"href": "https://mpc.blob.test/cancel_1.tif"}},
+            },
+            {
+                "id": "MOD14A1.A2025252.h13v09.061",
+                "properties": {"datetime": "2025-09-09T00:00:00Z"},
+                "assets": {"FireMask": {"href": "https://mpc.blob.test/cancel_2.tif"}},
+            },
+        ]
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://mpc.blob.test/cancel_1.tif").mock(
+            return_value=httpx.Response(200, content=cog_bytes)
+        )
+        router.get("https://mpc.blob.test/cancel_2.tif").mock(side_effect=_stall_second)
+
+        async with (
+            httpx.AsyncClient() as pub_raw,
+            ResilientHttpClient(
+                pub_raw,
+                rate_limiter=limiter,
+                max_attempts=1,
+                min_wait_seconds=0.01,
+                sleep_fn=_instant_sleep,
+            ) as pub_client,
+        ):
+            ext = CmrGlobalMaskExtractor(
+                search_client=pub_client,
+                download_client=pub_client,
+                public_download_client=pub_client,
+                raw_blob_store=blob_store,
+                tile_ledger=checkpoints,
+                lut_store=lut_store,
+                modis_decoder=modis_decoder,
+                viirs_decoder=viirs_decoder,
+                source_api=SourceAPI.ORNL_MODIS,
+                mask_source="mpc_stac",
+                stac_search_fn=_fake_stac,
+            )
+            unit = GlobalWorkUnit(
+                unit_id="u-cancel-mod14",
+                source_api=SourceAPI.ORNL_MODIS,
+                product="MOD14A1",
+                tier=ProcessingTier.SP,
+                window=DateWindow(date(2025, 9, 1), date(2025, 9, 16)),
+                tile_id="h13v09",
+                target_shards=(),
+            )
+            task = asyncio.create_task(ext.extract_global_batch(unit, "run-cancel-1"))
+            await asyncio.wait_for(second_started.wait(), timeout=5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            with closing(sqlite3.connect(tmp_path / "state.db")) as conn:
+                rows = dict(
+                    conn.execute(
+                        "SELECT obs_date, status FROM tile_granules WHERE product = 'MOD14A1'"
+                    ).fetchall()
+                )
+            assert rows == {"2025-09-01": "FAILED", "2025-09-09": "FAILED"}

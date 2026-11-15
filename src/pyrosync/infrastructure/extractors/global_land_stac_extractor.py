@@ -461,7 +461,7 @@ class GlobalLandStacExtractor(GlobalBatchExtractorPort):
                         batch.stage_completed(
                             ledger_date, last_audit.payload_checksum_sha256, item_row_count
                         )
-            except Exception:
+            except BaseException:
                 batch.fail_all()
                 raise
         batch.commit_all()
@@ -572,7 +572,7 @@ class GlobalLandStacExtractor(GlobalBatchExtractorPort):
                         )
                         lfs.append(decoded)
                     batch.stage_completed(ledger_date, sha, item_row_count)
-            except Exception:
+            except BaseException:
                 batch.fail_all()
                 raise
         batch.commit_all()
