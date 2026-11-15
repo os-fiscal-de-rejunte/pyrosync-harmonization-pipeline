@@ -16,6 +16,12 @@ from pyrosync.domain.policies.global_sharding import (
     shard_owner_for_cell,
     shards_from_aoi_presets,
 )
+from pyrosync.domain.policies.ml_features import (
+    compute_causal_vegetation_features,
+    compute_causal_weather_features,
+    compute_cyclic_solar_expressions,
+    compute_sparse_neighbor_fire_features,
+)
 from pyrosync.domain.policies.observation_mask import (
     DEFAULT_CLEAR_LAND_THRESHOLD,
     DEFAULT_MIN_IPW_CLEAR_FRACTION,
@@ -50,6 +56,11 @@ from pyrosync.domain.policies.qa_bitmask import (
     vnp14img_qa_has_glint_expr,
     vnp14img_qa_is_nominal_expr,
 )
+from pyrosync.domain.policies.sp_leakage_guard import (
+    assign_sample_weight_expr,
+    build_train_eligibility_expr,
+    calibrate_prior_logit,
+)
 from pyrosync.domain.policies.sp_nrt_reconciliation import (
     compute_sp_cutoff_date,
     is_sp_finalized_expr,
@@ -64,13 +75,20 @@ __all__ = [
     "MODIS_NADIR_AREA_KM2",
     "VIIRS_NADIR_AREA_KM2",
     "above_modis_equiv_mdl_expr",
+    "assign_sample_weight_expr",
     "boundary_geo_span_from_h3",
+    "build_train_eligibility_expr",
+    "calibrate_prior_logit",
     "calibrated_frp_expr",
     "classify_diurnal_window",
     "classify_observation_status_expr",
+    "compute_causal_vegetation_features",
+    "compute_causal_weather_features",
+    "compute_cyclic_solar_expressions",
     "compute_local_solar_hour",
     "compute_pixel_area_km2",
     "compute_sp_cutoff_date",
+    "compute_sparse_neighbor_fire_features",
     "detection_opportunity_weight_expr",
     "diurnal_window_expr",
     "dominant_obs_mask_key_expr",

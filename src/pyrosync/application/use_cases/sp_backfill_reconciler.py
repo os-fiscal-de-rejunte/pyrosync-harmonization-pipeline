@@ -15,6 +15,7 @@ from pyrosync.application.dto.results import LayerExecutionSummary, PartitionCom
 from pyrosync.application.use_cases.bronze_ingestion import BronzeIngestionUseCase
 from pyrosync.application.use_cases.gold_dimensions import GoldDimensionBuilderUseCase
 from pyrosync.application.use_cases.gold_harmonization import GoldHarmonizationUseCase
+from pyrosync.application.use_cases.gold_ml_features import GoldMLFeatureUseCase
 from pyrosync.application.use_cases.silver_cleaning import SilverCleaningUseCase
 from pyrosync.domain.exceptions import ConfigurationError
 from pyrosync.domain.models.entities import SensorSpec, SpatialShardSpec
@@ -46,6 +47,7 @@ class SpBackfillReconcilerUseCase:
         sensors: Sequence[SensorSpec],
         logger: TelemetryLoggerPort,
         metrics: MetricsCollectorPort,
+        gold_ml_features: GoldMLFeatureUseCase | None = None,
     ) -> None:
         self._watermarks = watermark_service
         self._checkpoints = checkpoint_store
@@ -57,6 +59,7 @@ class SpBackfillReconcilerUseCase:
         self._sensors = list(sensors)
         self._logger = logger
         self._metrics = metrics
+        self._gold_ml_features = gold_ml_features
 
     async def reconcile(self, request: ReconcileSPRequest) -> LayerExecutionSummary:
         """Re-ingests newly confirmed SP partitions and rebuilds Silver + Gold."""
@@ -84,6 +87,7 @@ class SpBackfillReconcilerUseCase:
         built_dims: set[tuple[str, int, int]] = set()
         dirty_neighbors: dict[tuple[str, int, int], date] = {}
         owner_refresh: dict[str, set[int]] = {}
+        ml_partitions: set[tuple[str, int, int]] = set()
 
         families = sorted({s.sensor_family for s in self._sensors}, key=lambda f: f.value)
         shard_cutoffs_map = self._watermarks.finalized_cutoffs_for_shards(
@@ -256,6 +260,7 @@ class SpBackfillReconcilerUseCase:
                     gold_res.grid_rows,
                     month_finalized,
                 )
+                ml_partitions.add((shard_id, year, month))
                 units_succeeded += 1
 
             for fam, (_, fam_end) in pending_windows.items():
@@ -299,9 +304,22 @@ class SpBackfillReconcilerUseCase:
             _record_gold_commits(
                 nb_id, year, month, nb_res.det_rows, nb_res.grid_rows, nb_finalized
             )
+            ml_partitions.add((nb_id, year, month))
 
         for own_id, yrs in sorted(owner_refresh.items()):
             self._gold_harm.reconcile_event_owners([own_id], sorted(yrs), run_id)
+
+        if self._gold_ml_features is not None:
+            for ml_sid, ml_yr, ml_mo in sorted(ml_partitions):
+                ml_rows = self._gold_ml_features.build_month_features(ml_sid, ml_yr, ml_mo, run_id)
+                commits.append(
+                    PartitionCommitResult(
+                        dataset_name="ml_grid_daily_features",
+                        partition_key=f"shard_id={ml_sid}/year={ml_yr}/month={ml_mo}",
+                        rows_written=ml_rows,
+                    )
+                )
+                total_rows += ml_rows
 
         elapsed = time.perf_counter() - t0
         self._metrics.increment("sp_reconcile.rows_written", value=float(total_rows))

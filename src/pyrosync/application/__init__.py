@@ -24,6 +24,7 @@ from pyrosync.application.use_cases import (
     BronzeIngestionUseCase,
     GoldDimensionBuilderUseCase,
     GoldHarmonizationUseCase,
+    GoldMLFeatureUseCase,
     SilverCleaningUseCase,
     SpBackfillReconcilerUseCase,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "GoldBuildResult",
     "GoldDimensionBuilderUseCase",
     "GoldHarmonizationUseCase",
+    "GoldMLFeatureUseCase",
     "HarmonizeRequest",
     "IngestRequest",
     "LayerExecutionSummary",
