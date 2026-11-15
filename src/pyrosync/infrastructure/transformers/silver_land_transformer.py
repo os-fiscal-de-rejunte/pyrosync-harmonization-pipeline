@@ -110,39 +110,36 @@ class SilverLandTransformer(SilverTransformerPort):
         valid_lc_mask = pl.col("value_raw").is_finite() & pl.col("value_raw").round(0).is_between(
             0.0, 17.0
         )
-        annual_lf = (
-            tagged.filter(pl.col("_layer_cat").is_in(["LC_TYPE1", "TREE_COVER"]))
-            .group_by(["shard_id", "year", "h3_cell_sk"])
-            .agg(
+        valid_lc_rows = tagged.filter((pl.col("_layer_cat") == "LC_TYPE1") & valid_lc_mask)
+        annual_lc_lf = (
+            valid_lc_rows.sort(["obs_date", "ingested_at_utc"])
+            .unique(subset=["shard_id", "year", "h3_cell_sk"], keep="last")
+            .select(
                 [
-                    pl.col("value_raw")
-                    .filter((pl.col("_layer_cat") == "LC_TYPE1") & valid_lc_mask)
-                    .first()
-                    .round(0)
-                    .cast(pl.Int8)
-                    .alias("_annual_lc"),
-                    pl.col("lc_source_year")
-                    .filter((pl.col("_layer_cat") == "LC_TYPE1") & valid_lc_mask)
-                    .max()
-                    .cast(pl.Int16)
-                    .alias("_annual_lc_year"),
-                    pl.col("value_raw")
-                    .filter(pl.col("_layer_cat") == "TREE_COVER")
-                    .mean()
-                    .cast(pl.Float32)
-                    .alias("_annual_tree_cover"),
+                    pl.col("shard_id"),
+                    pl.col("year"),
+                    pl.col("h3_cell_sk"),
+                    pl.col("value_raw").round(0).cast(pl.Int8).alias("_annual_lc"),
+                    pl.col("lc_source_year").cast(pl.Int16).alias("_annual_lc_year"),
                 ]
             )
+        )
+        annual_tree_lf = (
+            tagged.filter(pl.col("_layer_cat") == "TREE_COVER")
+            .group_by(["shard_id", "year", "h3_cell_sk"])
+            .agg(pl.col("value_raw").mean().cast(pl.Float32).alias("_annual_tree_cover"))
         )
 
         # Cross-year LC fallback per cell if valid annual LC came from a different year in the batch
         cell_lc_fallback_lf = (
-            tagged.filter((pl.col("_layer_cat") == "LC_TYPE1") & valid_lc_mask)
-            .group_by(["shard_id", "h3_cell_sk"])
-            .agg(
+            valid_lc_rows.sort(["obs_date", "ingested_at_utc"])
+            .unique(subset=["shard_id", "h3_cell_sk"], keep="last")
+            .select(
                 [
-                    pl.col("value_raw").first().round(0).cast(pl.Int8).alias("_cell_lc"),
-                    pl.col("lc_source_year").max().cast(pl.Int16).alias("_cell_lc_year"),
+                    pl.col("shard_id"),
+                    pl.col("h3_cell_sk"),
+                    pl.col("value_raw").round(0).cast(pl.Int8).alias("_cell_lc"),
+                    pl.col("lc_source_year").cast(pl.Int16).alias("_cell_lc_year"),
                 ]
             )
         )
@@ -164,23 +161,32 @@ class SilverLandTransformer(SilverTransformerPort):
         )
         interval_source = pl.concat([non_dem_rows, dem_only_rows], how="vertical")
 
+        obs_lc_lf = (
+            interval_source.filter(
+                (pl.col("_layer_cat") == "LC_TYPE1") & pl.col("value_raw").is_not_null()
+            )
+            .sort("ingested_at_utc")
+            .unique(subset=["shard_id", "year", "h3_cell_sk", "obs_date"], keep="last")
+            .select(
+                [
+                    pl.col("shard_id"),
+                    pl.col("year"),
+                    pl.col("h3_cell_sk"),
+                    pl.col("obs_date"),
+                    _encode_igbp_expr(pl.col("value_raw")).alias("_obs_lc"),
+                    pl.when(valid_lc_mask)
+                    .then(pl.col("lc_source_year").cast(pl.Int16))
+                    .otherwise(pl.lit(None, dtype=pl.Int16))
+                    .alias("_obs_lc_year"),
+                ]
+            )
+        )
         grouped_dates = (
             interval_source.group_by(["shard_id", "year", "h3_cell_sk", "obs_date"])
             .agg(
                 [
                     pl.col("h3_index").first().alias("h3_index"),
-                    pl.col("lc_source_year")
-                    .filter((pl.col("_layer_cat") == "LC_TYPE1") & valid_lc_mask)
-                    .max()
-                    .cast(pl.Int16)
-                    .alias("_obs_lc_year"),
                     pl.col("lc_source_year").max().cast(pl.Int16).alias("_batch_lc_year"),
-                    _encode_igbp_expr(
-                        pl.col("value_raw")
-                        .filter(pl.col("_layer_cat") == "LC_TYPE1")
-                        .drop_nulls()
-                        .first()
-                    ).alias("_obs_lc"),
                     pl.col("value_raw")
                     .filter(pl.col("_layer_cat") == "NDVI")
                     .mean()
@@ -200,7 +206,9 @@ class SilverLandTransformer(SilverTransformerPort):
                     pl.col("ingested_at_utc").max().alias("ingested_at_utc"),
                 ]
             )
-            .join(annual_lf, on=["shard_id", "year", "h3_cell_sk"], how="left")
+            .join(obs_lc_lf, on=["shard_id", "year", "h3_cell_sk", "obs_date"], how="left")
+            .join(annual_lc_lf, on=["shard_id", "year", "h3_cell_sk"], how="left")
+            .join(annual_tree_lf, on=["shard_id", "year", "h3_cell_sk"], how="left")
             .join(cell_lc_fallback_lf, on=["shard_id", "h3_cell_sk"], how="left")
             .join(cell_tree_fallback_lf, on=["shard_id", "h3_cell_sk"], how="left")
             .join(terrain_lf, on=["shard_id", "h3_cell_sk"], how="left")

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 
@@ -38,6 +37,7 @@ from pyrosync.domain.ports.repositories import PartitionedParquetRepositoryPort
 
 _MERRA2_LAT_STEP = 0.5
 _MERRA2_LON_STEP = 0.625
+_H3_SEED_BATCH_SIZE = 32
 
 _IGBP_LABELS: dict[int, str] = {
     0: "Water Bodies",
@@ -272,45 +272,27 @@ class GoldDimensionBuilderUseCase:
             run_id,
         )
 
-    def _seed_dim_merra2_and_h3(self, shards: Sequence[SpatialShardSpec], run_id: str) -> None:
-        h3_schema = arrow_schema_to_polars(GOLD_DIM_H3_CELL_ARROW_SCHEMA)
-
+    def _build_h3_cells_lf(
+        self,
+        shards: Sequence[SpatialShardSpec],
+        h3_schema: pl.Schema,
+    ) -> pl.LazyFrame:
         shard_ids_col: list[str] = []
         h3_cells_col: list[str] = []
-        merra_coord_frames: list[pl.LazyFrame] = []
-
         for shard in shards:
             cells = _resolve_shard_child_cells(shard, self._grid_res)
             shard_ids_col.extend([shard.shard_id] * len(cells))
             h3_cells_col.extend(cells)
 
-            for box in shard.span.split_antimeridian():
-                lat_idx = np.arange(
-                    math.floor(box.south / _MERRA2_LAT_STEP) - 1,
-                    math.ceil(box.north / _MERRA2_LAT_STEP) + 2,
-                )
-                lon_idx = np.arange(
-                    math.floor(box.west / _MERRA2_LON_STEP) - 1,
-                    math.ceil(box.east / _MERRA2_LON_STEP) + 2,
-                )
-                lats = np.clip(lat_idx * _MERRA2_LAT_STEP, -90.0, 90.0)
-                lons = np.clip(lon_idx * _MERRA2_LON_STEP, -180.0, 180.0)
-                grid_la, grid_lo = np.meshgrid(lats, lons, indexing="ij")
-                merra_coord_frames.append(
-                    pl.DataFrame(
-                        {
-                            "_raw_lat": grid_la.ravel().astype(np.float64),
-                            "_raw_lon": grid_lo.ravel().astype(np.float64),
-                        }
-                    ).lazy()
-                )
-
         snap_lat_h3, snap_lon_h3 = _snap_merra2_grid_exprs("centroid_lat", "centroid_lon")
-        h3_valid_lf = (
-            pl.DataFrame({"shard_id": shard_ids_col, "h3_index": h3_cells_col})
+        return (
+            pl.DataFrame(
+                {"shard_id": shard_ids_col, "h3_index": h3_cells_col},
+                schema={"shard_id": pl.Utf8, "h3_index": pl.Utf8},
+            )
             .lazy()
             .with_columns(
-                plh3.str_to_int("h3_index").alias("h3_cell_sk"),
+                plh3.str_to_int("h3_index").cast(pl.UInt64).alias("h3_cell_sk"),
                 pl.lit(self._grid_res, dtype=pl.Int8).alias("grid_resolution"),
                 (
                     plh3.cell_to_parent("h3_index", 5)
@@ -322,9 +304,9 @@ class GoldDimensionBuilderUseCase:
                     if self._grid_res >= 6
                     else pl.lit("0", dtype=pl.Utf8)
                 ).alias("h3_index_res6_parent"),
-                plh3.cell_to_lat("h3_index").alias("centroid_lat"),
-                plh3.cell_to_lng("h3_index").alias("centroid_lon"),
-                plh3.cell_area("h3_index", unit="km^2").alias("cell_area_km2"),
+                plh3.cell_to_lat("h3_index").cast(pl.Float64).alias("centroid_lat"),
+                plh3.cell_to_lng("h3_index").cast(pl.Float64).alias("centroid_lon"),
+                plh3.cell_area("h3_index", unit="km^2").cast(pl.Float64).alias("cell_area_km2"),
                 pl.lit("UNKNOWN", dtype=pl.Utf8).alias("biome_group"),
                 pl.lit(False).alias("static_water_mask"),
             )
@@ -347,13 +329,19 @@ class GoldDimensionBuilderUseCase:
             .cast(h3_schema)
         )
 
-        merra_coord_frames.append(
-            h3_valid_lf.select(
-                pl.col("centroid_lat").alias("_raw_lat"),
-                pl.col("centroid_lon").alias("_raw_lon"),
-            )
-        )
-        raw_merra_lf = pl.concat(merra_coord_frames, how="vertical").unique()
+    def _seed_dim_merra2_and_h3(self, shards: Sequence[SpatialShardSpec], run_id: str) -> None:
+        h3_schema = arrow_schema_to_polars(GOLD_DIM_H3_CELL_ARROW_SCHEMA)
+
+        # Canonical global 361 x 576 MERRA-2 lattice (0.5 deg lat x 0.625 deg lon)
+        lats = np.round(np.arange(-180, 181, dtype=np.float64) * _MERRA2_LAT_STEP, 4)
+        lons = np.round(np.arange(-288, 288, dtype=np.float64) * _MERRA2_LON_STEP, 4)
+        grid_la, grid_lo = np.meshgrid(lats, lons, indexing="ij")
+        raw_merra_lf = pl.DataFrame(
+            {
+                "_raw_lat": grid_la.ravel().astype(np.float64),
+                "_raw_lon": grid_lo.ravel().astype(np.float64),
+            }
+        ).lazy()
 
         h3_sentinel_lf = (
             pl.DataFrame(
@@ -390,16 +378,95 @@ class GoldDimensionBuilderUseCase:
             replace_partitions=True,
             target_partitions=[(SENTINEL_SHARD_ID,)],
         )
-        if shards:
+        for offset in range(0, len(shards), _H3_SEED_BATCH_SIZE):
+            batch = shards[offset : offset + _H3_SEED_BATCH_SIZE]
+            h3_batch_lf = self._build_h3_cells_lf(batch, h3_schema)
             self._gold.write_partitioned_atomic(
-                h3_valid_lf,
+                h3_batch_lf,
                 "dim_h3_cell",
                 ["shard_id"],
                 GOLD_DIM_H3_CELL_ARROW_SCHEMA,
                 run_id,
                 replace_partitions=True,
-                target_partitions=[(s.shard_id,) for s in shards],
+                target_partitions=[(s.shard_id,) for s in batch],
             )
+
+    def refresh_h3_cell_biomes(self, shard_ids: Sequence[str], run_id: str) -> int:
+        """Stage 2 enrichment: refreshes dim_h3_cell biome_group & water mask from Silver land."""
+        h3_schema = arrow_schema_to_polars(GOLD_DIM_H3_CELL_ARROW_SCHEMA)
+        updated_shards = 0
+        for shard_id in shard_ids:
+            if shard_id == SENTINEL_SHARD_ID:
+                continue
+            existing_h3_lf = self._gold.scan(
+                "dim_h3_cell",
+                filters=pl.col("shard_id") == shard_id,
+                expected_arrow_schema=GOLD_DIM_H3_CELL_ARROW_SCHEMA,
+            )
+            if existing_h3_lf.limit(1).collect(engine="streaming").is_empty():
+                continue
+
+            land_lf = self._silver.scan(
+                "silver_land_context",
+                filters=pl.col("shard_id") == shard_id,
+                expected_arrow_schema=SILVER_LAND_ARROW_SCHEMA,
+            ).filter(pl.col("lc_type1_igbp_code").is_between(0, 17))
+            if land_lf.limit(1).collect(engine="streaming").is_empty():
+                continue
+
+            modal_igbp_lf = (
+                land_lf.group_by(["h3_cell_sk", "lc_type1_igbp_code"])
+                .agg(
+                    [
+                        pl.len().alias("_cnt"),
+                        pl.col("valid_from_date").max().alias("_latest_date"),
+                        pl.col("static_water_mask").cast(pl.Int64).sum().alias("_water_cnt"),
+                    ]
+                )
+                .sort(
+                    ["h3_cell_sk", "_cnt", "_latest_date", "lc_type1_igbp_code"],
+                    descending=[False, True, True, False],
+                )
+                .unique(subset=["h3_cell_sk"], keep="first")
+                .with_columns(
+                    pl.col("lc_type1_igbp_code")
+                    .cast(pl.Int32)
+                    .replace_strict(_IGBP_FUEL_GROUPS, default="UNKNOWN")
+                    .cast(pl.Utf8)
+                    .alias("_new_biome_group"),
+                    (
+                        pl.col("lc_type1_igbp_code").is_in([0, 17])
+                        | (pl.col("_water_cnt") * 2 >= pl.col("_cnt"))
+                    ).alias("_new_static_water_mask"),
+                )
+                .select(["h3_cell_sk", "_new_biome_group", "_new_static_water_mask"])
+            )
+
+            refreshed_lf = (
+                existing_h3_lf.join(modal_igbp_lf, on="h3_cell_sk", how="left")
+                .with_columns(
+                    pl.col("_new_biome_group")
+                    .fill_null(pl.col("biome_group"))
+                    .alias("biome_group"),
+                    pl.col("_new_static_water_mask")
+                    .fill_null(pl.col("static_water_mask"))
+                    .alias("static_water_mask"),
+                )
+                .drop(["_new_biome_group", "_new_static_water_mask"])
+                .select(list(h3_schema.names()))
+                .cast(h3_schema)
+            )
+            self._gold.write_partitioned_atomic(
+                refreshed_lf,
+                "dim_h3_cell",
+                ["shard_id"],
+                GOLD_DIM_H3_CELL_ARROW_SCHEMA,
+                run_id,
+                replace_partitions=True,
+                target_partitions=[(shard_id,)],
+            )
+            updated_shards += 1
+        return updated_shards
 
     def _upsert_dim_merra2_grid(
         self,
@@ -634,12 +701,23 @@ class GoldDimensionBuilderUseCase:
 
         land_silver = self._silver.scan(
             "silver_land_context",
-            filters=(pl.col("shard_id") == shard_id) & (pl.col("year") == year),
+            filters=(pl.col("shard_id") == shard_id) & pl.col("year").is_in([year - 1, year]),
             expected_arrow_schema=SILVER_LAND_ARROW_SCHEMA,
         )
         igbp_col = pl.col("lc_type1_igbp_code").cast(pl.Int32)
         dim_veg_lf = (
-            land_silver.with_columns(
+            land_silver.sort(["year", "ingested_at_utc"])
+            .unique(subset=["h3_cell_sk", "valid_from_date"], keep="last")
+            .sort(["h3_cell_sk", "valid_from_date"])
+            .with_columns(
+                pl.lit(year, dtype=pl.Int16).alias("year"),
+                pl.col("valid_from_date")
+                .shift(-1)
+                .over(["shard_id", "h3_cell_sk"])
+                .fill_null(pl.lit(SENTINEL_END_DATE, dtype=pl.Date))
+                .alias("valid_to_date"),
+            )
+            .with_columns(
                 safe_positive_int64_hash(
                     pl.struct(
                         [
@@ -650,7 +728,6 @@ class GoldDimensionBuilderUseCase:
                         ]
                     )
                 ).alias("veg_land_key"),
-                pl.col("valid_to_date").fill_null(SENTINEL_END_DATE).alias("valid_to_date"),
                 igbp_col.replace_strict(_IGBP_LABELS, default="Unclassified").alias(
                     "lc_type1_label"
                 ),
@@ -659,8 +736,6 @@ class GoldDimensionBuilderUseCase:
                 ),
             )
             .with_columns((pl.col("valid_to_date") == SENTINEL_END_DATE).alias("is_current"))
-            .sort("ingested_at_utc")
-            .unique(subset=["h3_cell_sk", "valid_from_date"], keep="last")
         )
         self._gold.write_partitioned_atomic(
             dim_veg_lf,
