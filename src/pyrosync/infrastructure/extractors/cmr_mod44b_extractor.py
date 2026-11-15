@@ -192,7 +192,10 @@ class CmrMod44bExtractor(GlobalBatchExtractorPort):
         with tempfile.TemporaryDirectory(prefix="pyrosync_mod44b_") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
             for idx, granule in enumerate(matching):
-                obs_date = granule.time_start.date()
+                granule_date = granule.time_start.date()
+                obs_date = (
+                    date(target_year, 1, 1) if resolved_lc_year != target_year else granule_date
+                )
                 ledger_date = date(target_year, 1, 1)
                 if self._tile_ledger.has_tile_granule(tile_id, product, ledger_date):
                     continue
@@ -207,7 +210,7 @@ class CmrMod44bExtractor(GlobalBatchExtractorPort):
                     _, dl_sha = await self._download_client.stream_to_file(
                         granule.download_url, local_hdf, tokens=1.0
                     )
-                    rel_key = f"cmr_mod44b/{tile_id}/{product}/{obs_date:%Y%m%d}/{safe_gid}.hdf"
+                    rel_key = f"cmr_mod44b/{tile_id}/{product}/{granule_date:%Y%m%d}/{safe_gid}.hdf"
                     blob_uri, stored_sha = self._raw_blob_store.put_file(rel_key, local_hdf)
                     sha = stored_sha or dl_sha
                     last_audit = IngestionAudit(

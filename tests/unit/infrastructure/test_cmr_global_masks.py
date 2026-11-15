@@ -15,6 +15,7 @@ import polars_h3 as plh3
 import pytest
 import rasterio
 import respx
+from pydantic import SecretStr
 from rasterio.transform import from_origin
 
 from pyrosync.application.dto.requests import CleanRequest
@@ -28,6 +29,9 @@ from pyrosync.domain.exceptions import ConfigurationError
 from pyrosync.domain.models.entities import GlobalWorkUnit, SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SourceAPI
 from pyrosync.domain.models.value_objects import DateWindow, GeoSpan, IngestionAudit
+from pyrosync.infrastructure.auth.earthdata_auth import EarthdataRedirectAuth
+from pyrosync.infrastructure.config.container import build_container
+from pyrosync.infrastructure.config.settings import PyroSyncSettings
 from pyrosync.infrastructure.decoders.hdf5_viirs_decoder import Hdf5ViirsDecoder
 from pyrosync.infrastructure.decoders.modis_mask_decoder import ModisMaskDecoder
 from pyrosync.infrastructure.decoders.sinusoidal_proj import (
@@ -36,6 +40,7 @@ from pyrosync.infrastructure.decoders.sinusoidal_proj import (
     sinusoidal_tile_bounds_m,
 )
 from pyrosync.infrastructure.extractors.cmr_global_mask_extractor import CmrGlobalMaskExtractor
+from pyrosync.infrastructure.extractors.global_land_stac_extractor import GlobalLandStacExtractor
 from pyrosync.infrastructure.http.resilient_client import ResilientHttpClient
 from pyrosync.infrastructure.http.token_bucket import TokenBucketRateLimiter
 from pyrosync.infrastructure.persistence.blob_raw_store import RawBlobStore
@@ -454,3 +459,94 @@ async def test_cmr_global_mask_extractor_mpc_platform_and_tile_granules_dedup(
         assert v_lf_repeat.collect().is_empty()
         assert dl_route.call_count == 1
         assert checkpoints.has_tile_granule("h13v09", "VNP14A1", date(2025, 9, 2))
+
+
+@pytest.mark.asyncio
+async def test_cmr_global_mask_isolates_public_cog_downloads_from_earthdata_auth(
+    tmp_path: Path,
+    repo_root: Path,
+) -> None:
+    checkpoints = SqliteCheckpointStore(tmp_path / "state.db")
+    blob_store = RawBlobStore(tmp_path / "raw_blobs")
+    lut_store = SinusoidalH3LutStore(tmp_path / "luts")
+    modis_decoder = ModisMaskDecoder(lut_store, grid_resolution=6)
+    viirs_decoder = Hdf5ViirsDecoder()
+    limiter = TokenBucketRateLimiter(
+        capacity=5000.0, refill_rate_per_sec=100.0, sleep_fn=_instant_sleep
+    )
+
+    cog_fire = tmp_path / "mpc_fire.tif"
+    _write_sinu_multiband_tif(cog_fire, np.full((8, 24, 24), 5, dtype=np.uint8))
+    cog_bytes = cog_fire.read_bytes()
+
+    with respx.mock(assert_all_called=False) as router:
+
+        def _mpc_dl(request: httpx.Request) -> httpx.Response:
+            assert "Authorization" not in request.headers
+            return httpx.Response(200, content=cog_bytes)
+
+        mpc_route = router.get("https://mpc.blob.test/mod14a1_fire.tif").mock(side_effect=_mpc_dl)
+
+        def _fake_stac(_q: dict[str, Any]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "MOD14A1.A2025244.h13v09.061",
+                    "properties": {"datetime": "2025-09-01T00:00:00Z"},
+                    "assets": {"FireMask": {"href": "https://mpc.blob.test/mod14a1_fire.tif"}},
+                }
+            ]
+
+        async with (
+            httpx.AsyncClient(headers={"Authorization": "Bearer secret-edl"}) as ed_raw,
+            httpx.AsyncClient() as pub_raw,
+            ResilientHttpClient(
+                ed_raw, rate_limiter=limiter, min_wait_seconds=0.01, sleep_fn=_instant_sleep
+            ) as ed_client,
+            ResilientHttpClient(
+                pub_raw, rate_limiter=limiter, min_wait_seconds=0.01, sleep_fn=_instant_sleep
+            ) as pub_client,
+        ):
+            ext = CmrGlobalMaskExtractor(
+                search_client=pub_client,
+                download_client=ed_client,
+                public_download_client=pub_client,
+                raw_blob_store=blob_store,
+                tile_ledger=checkpoints,
+                lut_store=lut_store,
+                modis_decoder=modis_decoder,
+                viirs_decoder=viirs_decoder,
+                source_api=SourceAPI.ORNL_MODIS,
+                mask_source="mpc_stac",
+                stac_search_fn=_fake_stac,
+            )
+            unit = GlobalWorkUnit(
+                unit_id="u-iso-mod14",
+                source_api=SourceAPI.ORNL_MODIS,
+                product="MOD14A1",
+                tier=ProcessingTier.SP,
+                window=DateWindow(date(2025, 9, 1), date(2025, 9, 8)),
+                tile_id="h13v09",
+                target_shards=(),
+            )
+            lf, _ = await ext.extract_global_batch(unit, "run-iso")
+            assert not lf.collect().is_empty()
+            assert mpc_route.call_count == 1
+
+    c = build_container(
+        settings=PyroSyncSettings(
+            data_dir=tmp_path / "lake_iso",
+            config_dir=repo_root / "configs",
+            firms_map_key=SecretStr(""),
+        ),
+        require_credentials=False,
+    )
+    async with c:
+        modis_ext = c.extractor_factory.create_global(SourceAPI.ORNL_MODIS)
+        assert isinstance(modis_ext, CmrGlobalMaskExtractor)
+        assert isinstance(modis_ext._download_client._client.auth, EarthdataRedirectAuth)
+        assert modis_ext._public_download_client._client.auth is None
+        assert modis_ext._public_download_client is not modis_ext._download_client
+
+        land_ext = c.extractor_factory.create_global(SourceAPI.APPEEARS)
+        assert isinstance(land_ext, GlobalLandStacExtractor)
+        assert land_ext._download_client._client.auth is None

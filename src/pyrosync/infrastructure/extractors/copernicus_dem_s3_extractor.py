@@ -406,7 +406,11 @@ class CopernicusDemS3Extractor(GlobalBatchExtractorPort):
             for s_lat, w_lon in pending:
                 stem = copernicus_tile_stem(s_lat, w_lon)
                 uri = build_copernicus_dem_uri(
-                    s_lat, w_lon, vsi_scheme=self._vsi_scheme, https_base=self._https_base
+                    s_lat,
+                    w_lon,
+                    vsi_scheme=self._vsi_scheme,
+                    https_base=self._https_base,
+                    s3_bucket=self._s3_bucket,
                 )
                 if self._tile_ledger.claim_tile_granule(
                     stem, "COPERNICUS_DEM_90M", _DEM_STATIC_DATE, uri, WorkUnitStatus.IN_PROGRESS

@@ -135,9 +135,11 @@ class CmrGlobalMaskExtractor(GlobalBatchExtractorPort):
         cmr_base_url: str = DEFAULT_CMR_BASE_URL,
         mpc_stac_url: str = DEFAULT_MPC_STAC_URL,
         stac_search_fn: Callable[[dict[str, Any]], Sequence[Mapping[str, Any]]] | None = None,
+        public_download_client: ResilientHttpClient | None = None,
     ) -> None:
         self._search_client = search_client
         self._download_client = download_client
+        self._public_download_client = public_download_client or download_client
         self._raw_blob_store = raw_blob_store
         self._tile_ledger = tile_ledger
         self._lut_store = lut_store
@@ -247,13 +249,17 @@ class CmrGlobalMaskExtractor(GlobalBatchExtractorPort):
                 frp_tmp = tmp_dir / f"{idx}_{item_token}_frp.tif" if frp_href else None
 
                 try:
-                    _, dl_sha = await self._download_client.stream_to_file(
+                    _, dl_sha = await self._public_download_client.stream_to_file(
                         fire_href, fire_tmp, tokens=1.0
                     )
                     if qa_href and qa_tmp is not None:
-                        await self._download_client.stream_to_file(qa_href, qa_tmp, tokens=1.0)
+                        await self._public_download_client.stream_to_file(
+                            qa_href, qa_tmp, tokens=1.0
+                        )
                     if frp_href and frp_tmp is not None:
-                        await self._download_client.stream_to_file(frp_href, frp_tmp, tokens=1.0)
+                        await self._public_download_client.stream_to_file(
+                            frp_href, frp_tmp, tokens=1.0
+                        )
 
                     rel_key = (
                         f"mpc_cog/{tile_id}/{unit.product}/{item_date:%Y%m%d}/{item_token}_fire.tif"

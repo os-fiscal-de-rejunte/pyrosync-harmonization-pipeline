@@ -524,6 +524,7 @@ def build_container(
                     mask_source=loaded_settings.mask_source,
                     grid_resolution=grid_res,
                     executor=decoder_executor,
+                    public_download_client=public_download_client,
                 ),
                 CmrGlobalMaskExtractor(
                     cmr_search_client,
@@ -537,6 +538,7 @@ def build_container(
                     mask_source=loaded_settings.mask_source,
                     grid_resolution=grid_res,
                     executor=decoder_executor,
+                    public_download_client=public_download_client,
                 ),
             ]
         )
@@ -558,21 +560,30 @@ def build_container(
                 )
             )
 
-        if loaded_settings.land_source in {"mpc_cog", "cmr_sinusoidal"}:
-            land_http_client = (
-                public_download_client
-                if loaded_settings.land_source == "mpc_cog"
-                else cmr_download_client
-            )
+        if loaded_settings.land_source == "mpc_cog":
             global_extractors_list.append(
                 GlobalLandStacExtractor(
-                    land_http_client,
+                    public_download_client,
                     raw_blob_store,
                     checkpoint_store,
                     lut_store,
-                    land_source=loaded_settings.land_source,
+                    land_source="mpc_cog",
                     grid_resolution=grid_res,
                     executor=decoder_executor,
+                    download_client=public_download_client,
+                )
+            )
+        elif loaded_settings.land_source == "cmr_sinusoidal":
+            global_extractors_list.append(
+                GlobalLandStacExtractor(
+                    cmr_search_client,
+                    raw_blob_store,
+                    checkpoint_store,
+                    lut_store,
+                    land_source="cmr_sinusoidal",
+                    grid_resolution=grid_res,
+                    executor=decoder_executor,
+                    download_client=cmr_download_client,
                 )
             )
         else:

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import date
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -363,7 +364,15 @@ async def test_global_land_stac_cog_2400_4800_causal_prior_year_and_cmr_mod44b(
             assert lc_df.schema == arrow_schema_to_polars(BRONZE_APPEEARS_ARROW_SCHEMA)
             assert set(lc_df["year"].to_list()) == {2026}
             assert set(lc_df["lc_source_year"].to_list()) == {2025}
+            assert set(lc_df["obs_date"].to_list()) == {date(2026, 1, 1)}
             assert set(lc_df["value_raw"].to_list()) == {4.0}
+            with closing(sqlite3.connect(tmp_path / "state.db")) as conn:
+                lc_rc = conn.execute(
+                    "SELECT row_count FROM tile_granules "
+                    "WHERE tile_id=? AND product=? AND obs_date=?",
+                    ("h13v09", "MCD12Q1.061", "2026-01-01"),
+                ).fetchone()
+            assert lc_rc is not None and int(lc_rc[0]) == lc_df.height
             # Different resolution (48x48 vs 24x24) LUT built separately for MOD13Q1 250m VI
             ndvi_unit = GlobalWorkUnit(
                 unit_id="land-vi-2026",
@@ -592,3 +601,268 @@ async def test_appeears_continental_annual_cursor_and_mode_switch_wiring(
             c_alt.extractor_factory.create_global(SourceAPI.APPEEARS), AppeearsExtractor
         )
         assert isinstance(c_alt.extractor_factory.create_mod44b(), CmrMod44bExtractor)
+
+
+@pytest.mark.asyncio
+async def test_cmr_sinusoidal_land_fallback_s3_bucket_and_client_isolation(
+    tmp_path: Path,
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkpoints = SqliteCheckpointStore(tmp_path / "state.db")
+    blob_store = RawBlobStore(tmp_path / "raw_blobs")
+    lut_store = SinusoidalH3LutStore(tmp_path / "luts")
+    limiter = TokenBucketRateLimiter(
+        capacity=5000.0, refill_rate_per_sec=100.0, sleep_fn=_instant_sleep
+    )
+
+    # 1. CopernicusDemS3Extractor forwards custom s3_bucket into ledger URI
+    dem_arr = np.full((12, 12), 410.0, dtype=np.float32)
+    dem_tif = _write_wgs84_geotiff(
+        tmp_path / "custom_dem.tif", dem_arr, west=-48.0, north=-11.0, east=-47.0, south=-12.0
+    )
+    expected_custom_uri = build_copernicus_dem_uri(
+        -12, -48, vsi_scheme="vsis3", s3_bucket="custom-dem-bucket"
+    )
+
+    def _custom_opener(uri: str) -> rasterio.DatasetReader:
+        if uri != expected_custom_uri:
+            raise rasterio.errors.RasterioIOError(f"404 {uri}")
+        return rasterio.open(dem_tif)
+
+    dem_ext = CopernicusDemS3Extractor(
+        grid_resolution=6,
+        shard_resolution=1,
+        vsi_scheme="vsis3",
+        s3_bucket="custom-dem-bucket",
+        tile_ledger=checkpoints,
+        dataset_opener=_custom_opener,
+    )
+    await dem_ext.extract_global_batch(
+        GlobalWorkUnit(
+            unit_id="dem-custom-bucket",
+            source_api=SourceAPI.APPEEARS,
+            product="COPERNICUS_DEM_90M",
+            tier=ProcessingTier.STATIC,
+            window=DateWindow(date(2000, 2, 11), date(2000, 2, 11)),
+            tile_id="-12,-48",
+            target_shards=(),
+        ),
+        run_id="run-dem-bucket",
+    )
+    with closing(sqlite3.connect(tmp_path / "state.db")) as conn:
+        dem_uri_row = conn.execute(
+            "SELECT source_uri FROM tile_granules WHERE product = 'COPERNICUS_DEM_90M'"
+        ).fetchone()
+    assert dem_uri_row is not None and str(dem_uri_row[0]) == expected_custom_uri
+
+    # 2. CmrMod44bExtractor prior-year fallback emits obs_date aligned to target_year (2026-01-01)
+    # 3. GlobalLandStacExtractor(land_source="cmr_sinusoidal") runs full CMR + pyhdf HDF4 path
+    #    with zero MPC STAC calls, strict search/download client separation, and exact row_count.
+    with respx.mock(assert_all_called=False) as router:
+
+        def _cmr_handler(request: httpx.Request) -> httpx.Response:
+            short_name = request.url.params.get("short_name", "")
+            temporal = request.url.params.get("temporal", "")
+            if temporal.startswith("2026") and short_name in {"MOD44B", "MCD12Q1"}:
+                return httpx.Response(200, json={"feed": {"entry": []}})
+            if short_name == "MOD44B":
+                href = "https://lpdaac.test/MOD44B.A2025065.h13v09.061.hdf"
+                t_start = "2025-03-06T00:00:00Z"
+            elif short_name == "MCD12Q1":
+                href = "https://lpdaac.test/MCD12Q1.A2025001.h13v09.061.hdf"
+                t_start = "2025-01-01T00:00:00Z"
+            else:
+                href = "https://lpdaac.test/MOD13Q1.A2026017.h13v09.061.hdf"
+                t_start = "2026-01-17T00:00:00Z"
+            return httpx.Response(
+                200,
+                json={
+                    "feed": {
+                        "entry": [
+                            {
+                                "id": f"{short_name}-h13v09",
+                                "producer_granule_id": href.rsplit("/", 1)[-1],
+                                "time_start": t_start,
+                                "time_end": t_start,
+                                "links": [
+                                    {
+                                        "rel": "http://esipfed.org/ns/fedsearch/1.1/data#",
+                                        "href": href,
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                },
+            )
+
+        cmr_route = router.get("https://cmr.test/search/granules.json").mock(
+            side_effect=_cmr_handler
+        )
+        router.get("https://lpdaac.test/MOD44B.A2025065.h13v09.061.hdf").mock(
+            return_value=httpx.Response(200, content=b"MOD44B_HDF4")
+        )
+        router.get("https://lpdaac.test/MCD12Q1.A2025001.h13v09.061.hdf").mock(
+            return_value=httpx.Response(200, content=b"MCD12Q1_HDF4")
+        )
+        router.get("https://lpdaac.test/MOD13Q1.A2026017.h13v09.061.hdf").mock(
+            return_value=httpx.Response(200, content=b"MOD13Q1_HDF4")
+        )
+
+        stac_calls = 0
+
+        def _forbid_stac(_q: dict[str, Any]) -> list[dict[str, Any]]:
+            nonlocal stac_calls
+            stac_calls += 1
+            return []
+
+        async with (
+            httpx.AsyncClient() as search_raw,
+            httpx.AsyncClient(headers={"Authorization": "Bearer ed-dl"}) as dl_raw,
+            ResilientHttpClient(
+                search_raw, rate_limiter=limiter, min_wait_seconds=0.01, sleep_fn=_instant_sleep
+            ) as search_client,
+            ResilientHttpClient(
+                dl_raw, rate_limiter=limiter, min_wait_seconds=0.01, sleep_fn=_instant_sleep
+            ) as dl_client,
+        ):
+            # Missing pyhdf raises ConfigurationError on cmr_sinusoidal before STAC
+            monkeypatch.setitem(sys.modules, "pyhdf", None)
+            monkeypatch.setitem(sys.modules, "pyhdf.SD", None)
+            cmr_land = GlobalLandStacExtractor(
+                http_client=search_client,
+                download_client=dl_client,
+                raw_blob_store=blob_store,
+                tile_ledger=checkpoints,
+                lut_store=lut_store,
+                land_source="cmr_sinusoidal",
+                grid_resolution=6,
+                cmr_base_url="https://cmr.test",
+                stac_search_fn=_forbid_stac,
+            )
+            lc_2026_unit = GlobalWorkUnit(
+                unit_id="cmr-lc-2026",
+                source_api=SourceAPI.APPEEARS,
+                product="MCD12Q1.061",
+                tier=ProcessingTier.SP,
+                window=DateWindow(date(2026, 1, 1), date(2026, 12, 31)),
+                tile_id="h13v09",
+                target_shards=(),
+            )
+            with pytest.raises(ConfigurationError, match="hdf4"):
+                await cmr_land.extract_global_batch(lc_2026_unit, run_id="run-hdf4-guard")
+            assert stac_calls == 0
+
+            # Stub pyhdf.SD supporting MCD12Q1, MOD13Q1 ("250m 16 days NDVI"), and MOD44B
+            class _FakeSds:
+                def __init__(self, arr: np.ndarray[Any, Any], attrs: dict[str, Any]) -> None:
+                    self._arr = arr
+                    self._attrs = attrs
+
+                def get(self) -> np.ndarray[Any, Any]:
+                    return self._arr
+
+                def attributes(self) -> dict[str, Any]:
+                    return self._attrs
+
+            class _FakeLandSd:
+                def __init__(self, path: str, _mode: int) -> None:
+                    self._name = Path(path).name
+
+                def datasets(self) -> dict[str, tuple[Any, ...]]:
+                    if "MCD12Q1" in self._name:
+                        return {"LC_Type1": ((24, 24),)}
+                    if "MOD13Q1" in self._name:
+                        return {"250m 16 days NDVI": ((48, 48),)}
+                    return {"Percent_Tree_Cover": ((24, 24),)}
+
+                def select(self, sds_name: str) -> _FakeSds:
+                    if sds_name == "LC_Type1":
+                        return _FakeSds(np.full((24, 24), 8, dtype=np.uint8), {"_FillValue": 255})
+                    if sds_name == "250m 16 days NDVI":
+                        return _FakeSds(
+                            np.full((48, 48), 5500, dtype=np.int16),
+                            {"_FillValue": -3000, "scale_factor": 10000.0, "add_offset": 0.0},
+                        )
+                    return _FakeSds(np.full((24, 24), 47, dtype=np.uint8), {})
+
+                def end(self) -> None:
+                    return None
+
+            fake_sd_mod = ModuleType("pyhdf.SD")
+            fake_sd_mod.SD = _FakeLandSd  # type: ignore[attr-defined]
+            fake_sd_mod.SDC = SimpleNamespace(READ=1)  # type: ignore[attr-defined]
+            fake_pyhdf_pkg = ModuleType("pyhdf")
+            fake_pyhdf_pkg.SD = fake_sd_mod  # type: ignore[attr-defined]
+            monkeypatch.setitem(sys.modules, "pyhdf", fake_pyhdf_pkg)
+            monkeypatch.setitem(sys.modules, "pyhdf.SD", fake_sd_mod)
+
+            lc_lf, _ = await cmr_land.extract_global_batch(lc_2026_unit, run_id="run-cmr-lc")
+            lc_df = lc_lf.collect()
+            assert lc_df.schema == arrow_schema_to_polars(BRONZE_APPEEARS_ARROW_SCHEMA)
+            assert set(lc_df["year"].to_list()) == {2026}
+            assert set(lc_df["lc_source_year"].to_list()) == {2025}
+            assert set(lc_df["obs_date"].to_list()) == {date(2026, 1, 1)}
+            assert set(lc_df["value_raw"].to_list()) == {8.0}
+
+            vi_unit = GlobalWorkUnit(
+                unit_id="cmr-vi-2026",
+                source_api=SourceAPI.APPEEARS,
+                product="MOD13Q1.061",
+                tier=ProcessingTier.SP,
+                window=DateWindow(date(2026, 1, 17), date(2026, 1, 17)),
+                tile_id="h13v09",
+                target_shards=(),
+            )
+            vi_lf, _ = await cmr_land.extract_global_batch(vi_unit, run_id="run-cmr-vi")
+            vi_df = vi_lf.collect()
+            assert vi_df["value_raw"].to_list() == pytest.approx([0.55] * vi_df.height, abs=1e-4)
+            assert stac_calls == 0
+
+            with closing(sqlite3.connect(tmp_path / "state.db")) as conn:
+                row_lc = conn.execute(
+                    "SELECT row_count FROM tile_granules WHERE product=? AND obs_date=?",
+                    ("MCD12Q1.061", "2026-01-01"),
+                ).fetchone()
+            assert row_lc is not None and int(row_lc[0]) == lc_df.height
+
+            mod44b_ext = CmrMod44bExtractor(
+                search_client=search_client,
+                download_client=dl_client,
+                raw_blob_store=blob_store,
+                tile_ledger=checkpoints,
+                lut_store=lut_store,
+                cmr_base_url="https://cmr.test",
+            )
+            m44b_2026_unit = GlobalWorkUnit(
+                unit_id="mod44b-h13v09-2026",
+                source_api=SourceAPI.APPEEARS,
+                product="MOD44B.061",
+                tier=ProcessingTier.SP,
+                window=DateWindow(date(2026, 1, 1), date(2026, 12, 31)),
+                tile_id="h13v09",
+                target_shards=(),
+            )
+            m44b_lf, _ = await mod44b_ext.extract_global_batch(m44b_2026_unit, run_id="run-m44b-26")
+            m44b_df = m44b_lf.collect()
+            assert set(m44b_df["year"].to_list()) == {2026}
+            assert set(m44b_df["lc_source_year"].to_list()) == {2025}
+            assert set(m44b_df["obs_date"].to_list()) == {date(2026, 1, 1)}
+            assert cmr_route.call_count >= 4
+
+    c_cmr_land = build_container(
+        settings=PyroSyncSettings(
+            data_dir=tmp_path / "data_cmr_land",
+            config_dir=repo_root / "configs",
+            firms_map_key=SecretStr(""),
+            land_source="cmr_sinusoidal",
+        ),
+        require_credentials=False,
+    )
+    async with c_cmr_land:
+        land_ext = c_cmr_land.extractor_factory.create_global(SourceAPI.APPEEARS)
+        assert isinstance(land_ext, GlobalLandStacExtractor)
+        assert land_ext._http._client.auth is None
+        assert land_ext._download_client._client.auth is not None
+        assert land_ext._http is not land_ext._download_client
