@@ -2,11 +2,13 @@ import json
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
+from zipfile import ZipFile
 
 from shapely import Point, STRtree
 from shapely.geometry import shape
 
 ARQUIVO = Path(__file__).parent / "recursos" / "natural_earth_50m_paises.geojson"
+ARQUIVO_REGIOES = Path(__file__).parent / "recursos" / "natural_earth_10m_regioes.zip"
 
 
 def normalizar(texto):
@@ -29,7 +31,18 @@ class Paises:
             posicao = len(self.geometrias)
             self.geometrias.append(geometria)
             self.nomes.append(nome)
-            for campo in ("ADMIN", "NAME", "NAME_EN", "ISO_A2", "ISO_A3", "ADM0_A3"):
+            for campo in (
+                "ADMIN",
+                "NAME",
+                "NAME_LONG",
+                "NAME_EN",
+                "NAME_PT",
+                "NAME_ES",
+                "NAME_FR",
+                "ISO_A2",
+                "ISO_A3",
+                "ADM0_A3",
+            ):
                 valor = propriedades.get(campo)
                 if isinstance(valor, str) and valor and valor != "-99":
                     self.indice.setdefault(normalizar(valor), posicao)
@@ -57,3 +70,36 @@ class Paises:
 @lru_cache(maxsize=1)
 def paises():
     return Paises()
+
+
+class Regioes:
+    def __init__(self, arquivo=ARQUIVO_REGIOES):
+        self.arquivo = arquivo
+        with ZipFile(arquivo) as pacote:
+            registros = json.loads(pacote.read("index.json"))
+        self.indice = {}
+        for registro in registros:
+            for nome in registro["nomes"]:
+                self.indice.setdefault(normalizar(nome), []).append(registro)
+
+    def obter(self, nome, pais=None):
+        encontrados = self.indice.get(normalizar(nome), [])
+        if pais:
+            encontrados = [r for r in encontrados if normalizar(r["pais"]) == normalizar(pais)]
+        encontrados = list({r["id"]: r for r in encontrados}.values())
+        if not encontrados:
+            raise ValueError(
+                "Região não encontrada. Informe um estado, província ou uma área por coordenadas."
+            )
+        if len(encontrados) > 1:
+            paises_encontrados = sorted({r["pais"] for r in encontrados})
+            raise ValueError("Região ambígua. Informe o país: " + ", ".join(paises_encontrados))
+        registro = encontrados[0]
+        with ZipFile(self.arquivo) as pacote:
+            geometria = shape(json.loads(pacote.read(f"{registro['id']}.json")))
+        return registro["nome"], registro["pais"], geometria
+
+
+@lru_cache(maxsize=1)
+def regioes_administrativas():
+    return Regioes()

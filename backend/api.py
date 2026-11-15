@@ -1,7 +1,6 @@
 import hashlib
 import json
 import os
-from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -15,11 +14,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from shapely import Point
 
 from backend.banco import consulta
+from backend.calendario import consultar as consultar_calendario
 from backend.geografia import paises
 
 RAIZ = Path(__file__).resolve().parent.parent
 with (RAIZ / "configs" / "regions.yaml").open(encoding="utf-8") as arquivo:
-    REGIOES = {x["region_id"]: x["display_name"] for x in yaml.safe_load(arquivo)["regions"]}
+    REGIOES_DETALHADAS = {x["region_id"]: x for x in yaml.safe_load(arquivo)["regions"]}
+    REGIOES = {chave: valor["display_name"] for chave, valor in REGIOES_DETALHADAS.items()}
 
 app = FastAPI(title="PYRO — API de dados harmonizados", version="2.0.0")
 origens = os.environ.get(
@@ -303,31 +304,28 @@ def celulas(
 def calendario(
     inicio: date,
     fim: date,
-    pais: str | None = None,
-    area: str | None = None,
-    regiao: str | None = None,
+    pais: str | None = Query(
+        None, description="Nome ou código ISO do país, por exemplo Brasil ou USA."
+    ),
+    area: str | None = Query(
+        None, description="Retângulo oeste,sul,leste,norte em graus decimais."
+    ),
+    regiao: str | None = Query(
+        None, description="Estado, província ou identificador de região configurada."
+    ),
     sensor: Literal["MODIS", "VIIRS"] | None = None,
     processamento: Literal["SP", "NRT"] | None = None,
-    camada: Literal["curated", "cleaned"] = "curated",
+    camada: Literal["curated", "cleaned"] = Query(
+        "curated",
+        description="Mantido por compatibilidade. O calendário consulta dados FIRMS diretamente.",
+    ),
+    max_dias: int = Query(
+        5, ge=1, le=31, description="Dias por página; use proximo_inicio para continuar."
+    ),
 ):
-    sql, parametros, _, geometria = query_focos(
-        camada, inicio, fim, pais, area, regiao, sensor, processamento
+    return consultar_calendario(
+        inicio, fim, pais, area, regiao, sensor, processamento, camada, max_dias, REGIOES_DETALHADAS
     )
-    contagens = Counter()
-    for item in percorrer(sql, parametros):
-        if dentro(item, geometria):
-            contagens[(item["acq_datetime_utc"].strftime("%Y-%m"), item["sensor_familia"])] += 1
-    registros = [
-        {"mes": mes, "sensor_family": familia, "deteccoes": quantidade}
-        for (mes, familia), quantidade in sorted(contagens.items())
-    ]
-    return {
-        "inicio": inicio.isoformat(),
-        "fim": fim.isoformat(),
-        "camada": camada,
-        "registros": registros,
-        "aviso": "Meses sem registros não comprovam ausência de fogo ou cobertura de observação.",
-    }
 
 
 @app.get("/api/previsao")
