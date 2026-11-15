@@ -1220,3 +1220,460 @@ async def test_global_fanout_sept_to_oct_8day_preserves_tail_and_force_reingest_
             assert date(2025, 9, 30) in set(sep_after["obs_date"].to_list())
             assert set(sep_after["processing_tier"].to_list()) == {"SP"}
             assert date(2025, 9, 5) not in set(sep_after["obs_date"].to_list())
+
+
+def _write_test_8day_cog(path: Path) -> bytes:
+    x_min, _, x_max, y_max = sinusoidal_tile_bounds_m(13, 9)
+    px = (x_max - x_min) / 24
+    crs_proj4 = f"+proj=sinu +lon_0=0 +x_0=0 +y_0=0 +R={R_EARTH_M} +units=m +no_defs"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=24,
+        width=24,
+        count=8,
+        dtype=np.uint8,
+        crs=crs_proj4,
+        transform=from_origin(x_min, y_max, px, px),
+    ) as dst:
+        dst.write(np.full((8, 24, 24), 5, dtype=np.uint8))
+    return path.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_firms_middle_chunk_skip_preserves_completed_days(
+    lakehouse_dirs: dict[str, Path],
+) -> None:
+    cerrado = _make_cerrado_shard()
+    registry = _StubRegistry([cerrado])
+    bronze_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["bronze"])
+    checkpoints = SqliteCheckpointStore(lakehouse_dirs["checkpoints"] / "state.db")
+    logger = StructlogTelemetryLogger()
+    metrics = InMemoryMetricsCollector()
+    fail_starts: set[date] = {date(2025, 9, 1), date(2025, 9, 11)}
+
+    class _ChunkFirmsExtractor(GlobalBatchExtractorPort):
+        @property
+        def source_api(self) -> SourceAPI:
+            return SourceAPI.FIRMS
+
+        async def extract_global_batch(
+            self, unit: GlobalWorkUnit, run_id: str
+        ) -> tuple[pl.LazyFrame, IngestionAudit]:
+            if unit.window.start in fail_starts:
+                raise RuntimeError(f"outage on {unit.window.start}")
+            acq = date(
+                unit.window.start.year,
+                unit.window.start.month,
+                unit.window.start.day + 1,
+            ).isoformat()
+            row = pl.DataFrame(
+                {
+                    "shard_id": [cerrado.shard_id],
+                    "year": pl.Series([2025], dtype=pl.Int16),
+                    "month": pl.Series([9], dtype=pl.Int8),
+                    "latitude": [cerrado.center_lat],
+                    "longitude": [cerrado.center_lon],
+                    "bright_mir_raw_k": pl.Series([340.0], dtype=pl.Float32),
+                    "bright_tir_raw_k": pl.Series([295.0], dtype=pl.Float32),
+                    "scan": pl.Series([0.4], dtype=pl.Float32),
+                    "track": pl.Series([0.4], dtype=pl.Float32),
+                    "acq_date": [acq],
+                    "acq_time": ["1300"],
+                    "satellite": ["N"],
+                    "instrument": ["VIIRS"],
+                    "confidence_raw": ["h"],
+                    "version": ["2.0"],
+                    "frp": pl.Series([20.0], dtype=pl.Float32),
+                    "daynight": ["D"],
+                    "type_raw": pl.Series([0], dtype=pl.Int8),
+                    "ingestion_id": [f"ing-{unit.unit_id}"],
+                    "ingested_at_utc": pl.Series(
+                        [datetime.now(UTC)], dtype=pl.Datetime("us", "UTC")
+                    ),
+                    "source_api": ["firms"],
+                    "source_endpoint": ["/firms"],
+                    "source_product": [unit.product],
+                    "processing_tier": [unit.tier.value],
+                    "partition_key": [f"shard_id={cerrado.shard_id}/year=2025/month=9"],
+                    "payload_checksum_sha256": ["f" * 64],
+                    "raw_blob_uri": pl.Series([None], dtype=pl.Utf8),
+                }
+            ).lazy()
+            return row, _make_audit(unit.product, unit.tier, f"firms/{acq}")
+
+    viirs_only = [s for s in _sensors() if s.sensor_family == SensorFamily.VIIRS]
+    planner = GlobalShardPlanner(registry, firms_band_days=5)
+    async with AsyncDispatcher(
+        checkpoints, logger, metrics, max_concurrency=4, max_workers=2
+    ) as dispatcher:
+        bronze_uc = BronzeIngestionUseCase(
+            extractors={},
+            bronze_repo=bronze_repo,
+            checkpoint_store=checkpoints,
+            planner=PartitionPlanner(_StubTileResolver()),
+            watermark_service=WatermarkService(
+                checkpoints, _StubAvailability(date(2025, 9, 20)), sp_safety_lag_days=0
+            ),
+            dispatcher=dispatcher,
+            logger=logger,
+            metrics=metrics,
+            shards=[cerrado],
+            sensors=viirs_only,
+            global_extractors={SourceAPI.FIRMS: _ChunkFirmsExtractor()},
+            global_planner=planner,
+        )
+        # Run 1: [01..05] and [11..15] fail; middle chunk [06..10] commits (2025-09-07)
+        r1 = await bronze_uc.execute_global_fanout(
+            IngestRequest(
+                shard_ids=(cerrado.shard_id,),
+                start_date=date(2025, 9, 1),
+                end_date=date(2025, 9, 15),
+                source_apis=(SourceAPI.FIRMS,),
+                include_static=False,
+                run_id="run-mid-1",
+            ),
+            today=date(2025, 9, 25),
+            fail_fast=False,
+        )
+        assert r1.units_failed == 2
+
+        # Run 2: retry [01..05] (09-02) and [11..15] (09-12) while [06..10] is checkpoint-skipped
+        fail_starts.clear()
+        r2 = await bronze_uc.execute_global_fanout(
+            IngestRequest(
+                shard_ids=(cerrado.shard_id,),
+                start_date=date(2025, 9, 1),
+                end_date=date(2025, 9, 15),
+                source_apis=(SourceAPI.FIRMS,),
+                include_static=False,
+                run_id="run-mid-2",
+            ),
+            today=date(2025, 9, 25),
+            fail_fast=False,
+        )
+        assert r2.errors == ()
+
+        df = bronze_repo.scan(
+            "bronze_firms_hotspots",
+            filters=pl.col("shard_id") == cerrado.shard_id,
+            expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
+        ).collect()
+        assert sorted(df["acq_date"].to_list()) == ["2025-09-02", "2025-09-07", "2025-09-12"]
+
+
+@pytest.mark.asyncio
+async def test_mask_skipped_middle_tile_granules_preserved_on_wider_backfill(
+    tmp_path: Path,
+    lakehouse_dirs: dict[str, Path],
+) -> None:
+    cerrado_tile = SpatialShardSpec(
+        shard_id=h3.latlng_to_cell(-9.0, -45.5, 1),
+        shard_resolution=1,
+        center_lat=-9.0,
+        center_lon=-45.5,
+        span=GeoSpan(west=-48.0, south=-12.0, east=-43.0, north=-6.0),
+        neighbor_shard_ids=(),
+        intersecting_tile_ids=("h13v09",),
+        is_land_bearing=True,
+        is_polar_ice=False,
+    )
+    registry = _StubRegistry([cerrado_tile])
+    bronze_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["bronze"])
+    checkpoints = SqliteCheckpointStore(lakehouse_dirs["checkpoints"] / "state.db")
+    blob_store = RawBlobStore(lakehouse_dirs["raw_blobs"])
+    lut_store = SinusoidalH3LutStore(tmp_path / "luts_mid")
+    modis_decoder = ModisMaskDecoder(lut_store, grid_resolution=6)
+    viirs_decoder = Hdf5ViirsDecoder()
+    logger = StructlogTelemetryLogger()
+    metrics = InMemoryMetricsCollector()
+
+    async def _instant(_: float) -> None:
+        return None
+
+    limiter = TokenBucketRateLimiter(capacity=5000.0, refill_rate_per_sec=100.0, sleep_fn=_instant)
+    cog_bytes = _write_test_8day_cog(tmp_path / "mid_mask.tif")
+    items_for_search: list[dict[str, Any]] = [
+        {
+            "id": "MOD14A1.A2025252.h13v09.061",
+            "properties": {"datetime": "2025-09-09T00:00:00Z"},
+            "assets": {"FireMask": {"href": "https://mpc.blob.test/sep09.tif"}},
+        }
+    ]
+    modis_only = [s for s in _sensors() if s.sensor_family == SensorFamily.MODIS]
+    planner = GlobalShardPlanner(registry)
+
+    with respx.mock(assert_all_called=False) as router:
+        for slug in ("sep01", "sep09", "sep17"):
+            router.get(f"https://mpc.blob.test/{slug}.tif").mock(
+                return_value=httpx.Response(200, content=cog_bytes)
+            )
+
+        async with (
+            httpx.AsyncClient() as raw_http,
+            ResilientHttpClient(
+                raw_http,
+                rate_limiter=limiter,
+                min_wait_seconds=0.01,
+                sleep_fn=_instant,
+            ) as http_client,
+            AsyncDispatcher(
+                checkpoints, logger, metrics, max_concurrency=4, max_workers=2
+            ) as dispatcher,
+        ):
+            cmr_ext = CmrGlobalMaskExtractor(
+                search_client=http_client,
+                download_client=http_client,
+                public_download_client=http_client,
+                raw_blob_store=blob_store,
+                tile_ledger=checkpoints,
+                lut_store=lut_store,
+                modis_decoder=modis_decoder,
+                viirs_decoder=viirs_decoder,
+                source_api=SourceAPI.ORNL_MODIS,
+                mask_source="mpc_stac",
+                stac_search_fn=lambda _q: list(items_for_search),
+            )
+            bronze_uc = BronzeIngestionUseCase(
+                extractors={},
+                bronze_repo=bronze_repo,
+                checkpoint_store=checkpoints,
+                planner=PartitionPlanner(_StubTileResolver()),
+                watermark_service=WatermarkService(
+                    checkpoints, _StubAvailability(date(2025, 10, 15)), sp_safety_lag_days=0
+                ),
+                dispatcher=dispatcher,
+                logger=logger,
+                metrics=metrics,
+                shards=[cerrado_tile],
+                sensors=modis_only,
+                global_extractors={SourceAPI.ORNL_MODIS: cmr_ext},
+                global_planner=planner,
+            )
+
+            # Run 1: ingest only middle granule (2025-09-09 .. 2025-09-16)
+            r1 = await bronze_uc.execute_global_fanout(
+                IngestRequest(
+                    shard_ids=(cerrado_tile.shard_id,),
+                    start_date=date(2025, 9, 9),
+                    end_date=date(2025, 9, 16),
+                    source_apis=(SourceAPI.ORNL_MODIS,),
+                    include_static=False,
+                    run_id="run-mask-mid-1",
+                )
+            )
+            assert r1.errors == ()
+
+            # Run 2: backfill full Sept -> tile_granules skips sep09; sep09..16 MUST survive!
+            items_for_search.extend(
+                [
+                    {
+                        "id": "MOD14A1.A2025244.h13v09.061",
+                        "properties": {"datetime": "2025-09-01T00:00:00Z"},
+                        "assets": {"FireMask": {"href": "https://mpc.blob.test/sep01.tif"}},
+                    },
+                    {
+                        "id": "MOD14A1.A2025260.h13v09.061",
+                        "properties": {"datetime": "2025-09-17T00:00:00Z"},
+                        "assets": {"FireMask": {"href": "https://mpc.blob.test/sep17.tif"}},
+                    },
+                ]
+            )
+            r2 = await bronze_uc.execute_global_fanout(
+                IngestRequest(
+                    shard_ids=(cerrado_tile.shard_id,),
+                    start_date=date(2025, 9, 1),
+                    end_date=date(2025, 9, 30),
+                    source_apis=(SourceAPI.ORNL_MODIS,),
+                    include_static=False,
+                    force_reingest_sp=True,
+                    run_id="run-mask-mid-2",
+                )
+            )
+            assert r2.errors == ()
+
+            df = bronze_repo.scan(
+                "bronze_compact_mask_cells",
+                filters=(pl.col("shard_id") == cerrado_tile.shard_id) & (pl.col("month") == 9),
+                expected_arrow_schema=BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA,
+            ).collect()
+            expected_days = {date(2025, 9, d) for d in range(1, 25)}
+            assert expected_days == set(df["obs_date"].to_list())
+
+
+@pytest.mark.asyncio
+async def test_mask_multimonth_force_reingest_sp_sweeps_sept_nrt_when_oct_has_rows(
+    tmp_path: Path,
+    lakehouse_dirs: dict[str, Path],
+) -> None:
+    cerrado_tile = SpatialShardSpec(
+        shard_id=h3.latlng_to_cell(-9.0, -45.5, 1),
+        shard_resolution=1,
+        center_lat=-9.0,
+        center_lon=-45.5,
+        span=GeoSpan(west=-48.0, south=-12.0, east=-43.0, north=-6.0),
+        neighbor_shard_ids=(),
+        intersecting_tile_ids=("h13v09",),
+        is_land_bearing=True,
+        is_polar_ice=False,
+    )
+    registry = _StubRegistry([cerrado_tile])
+    bronze_repo = AtomicPartitionedParquetRepository(lakehouse_dirs["bronze"])
+    checkpoints = SqliteCheckpointStore(lakehouse_dirs["checkpoints"] / "state.db")
+    blob_store = RawBlobStore(lakehouse_dirs["raw_blobs"])
+    lut_store = SinusoidalH3LutStore(tmp_path / "luts_mm")
+    modis_decoder = ModisMaskDecoder(lut_store, grid_resolution=6)
+    viirs_decoder = Hdf5ViirsDecoder()
+    logger = StructlogTelemetryLogger()
+    metrics = InMemoryMetricsCollector()
+
+    async def _instant(_: float) -> None:
+        return None
+
+    limiter = TokenBucketRateLimiter(capacity=5000.0, refill_rate_per_sec=100.0, sleep_fn=_instant)
+    cog_bytes = _write_test_8day_cog(tmp_path / "mm_mask.tif")
+
+    def _fake_stac(query: dict[str, Any]) -> list[dict[str, Any]]:
+        dt_range = str(query.get("datetime", ""))
+        items = [
+            {
+                "id": "MOD14A1.A2025273.h13v09.061",
+                "properties": {"datetime": "2025-09-30T00:00:00Z"},
+                "assets": {"FireMask": {"href": "https://mpc.blob.test/sep30.tif"}},
+            }
+        ]
+        if "2025-10" in dt_range:
+            items.append(
+                {
+                    "id": "MOD14A1.A2025281.h13v09.061",
+                    "properties": {"datetime": "2025-10-08T00:00:00Z"},
+                    "assets": {"FireMask": {"href": "https://mpc.blob.test/oct08.tif"}},
+                }
+            )
+        return items
+
+    modis_only = [s for s in _sensors() if s.sensor_family == SensorFamily.MODIS]
+    planner = GlobalShardPlanner(registry)
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://mpc.blob.test/sep30.tif").mock(
+            return_value=httpx.Response(200, content=cog_bytes)
+        )
+        router.get("https://mpc.blob.test/oct08.tif").mock(
+            return_value=httpx.Response(200, content=cog_bytes)
+        )
+
+        async with (
+            httpx.AsyncClient() as raw_http,
+            ResilientHttpClient(
+                raw_http,
+                rate_limiter=limiter,
+                min_wait_seconds=0.01,
+                sleep_fn=_instant,
+            ) as http_client,
+            AsyncDispatcher(
+                checkpoints, logger, metrics, max_concurrency=4, max_workers=2
+            ) as dispatcher,
+        ):
+            cmr_ext = CmrGlobalMaskExtractor(
+                search_client=http_client,
+                download_client=http_client,
+                public_download_client=http_client,
+                raw_blob_store=blob_store,
+                tile_ledger=checkpoints,
+                lut_store=lut_store,
+                modis_decoder=modis_decoder,
+                viirs_decoder=viirs_decoder,
+                source_api=SourceAPI.ORNL_MODIS,
+                mask_source="mpc_stac",
+                stac_search_fn=_fake_stac,
+            )
+            bronze_uc = BronzeIngestionUseCase(
+                extractors={},
+                bronze_repo=bronze_repo,
+                checkpoint_store=checkpoints,
+                planner=PartitionPlanner(_StubTileResolver()),
+                watermark_service=WatermarkService(
+                    checkpoints, _StubAvailability(date(2025, 11, 15)), sp_safety_lag_days=0
+                ),
+                dispatcher=dispatcher,
+                logger=logger,
+                metrics=metrics,
+                shards=[cerrado_tile],
+                sensors=modis_only,
+                global_extractors={SourceAPI.ORNL_MODIS: cmr_ext},
+                global_planner=planner,
+            )
+
+            # Run 1: Sept SP completes (2025-09-30 + Oct 1..7)
+            r1 = await bronze_uc.execute_global_fanout(
+                IngestRequest(
+                    shard_ids=(cerrado_tile.shard_id,),
+                    start_date=date(2025, 9, 1),
+                    end_date=date(2025, 9, 30),
+                    source_apis=(SourceAPI.ORNL_MODIS,),
+                    include_static=False,
+                    run_id="run-mm-1",
+                )
+            )
+            assert r1.errors == ()
+
+            # Seed stale NRT in Sept
+            sep_cur = bronze_repo.scan(
+                "bronze_compact_mask_cells",
+                filters=(pl.col("shard_id") == cerrado_tile.shard_id) & (pl.col("month") == 9),
+                expected_arrow_schema=BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA,
+            ).collect()
+            stale_nrt = _compact_mask_row(
+                cerrado_tile.shard_id,
+                "h13v09",
+                int(sep_cur["h3_cell_sk"][0]),
+                date(2025, 9, 5),
+                "MOD14A1",
+                "MODIS_TERRA",
+                clear_px=1,
+                fire_px=0,
+                processing_tier="NRT",
+            )
+            bronze_repo.write_partitioned_atomic(
+                pl.concat([sep_cur.lazy(), stale_nrt], how="vertical"),
+                dataset_name="bronze_compact_mask_cells",
+                partition_cols=["shard_id", "year", "month"],
+                expected_arrow_schema=BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA,
+                run_id="seed-mm-nrt",
+                replace_partitions=True,
+                target_partitions=[(cerrado_tile.shard_id, 2025, 9)],
+            )
+
+            # Run 2: multi-month Sept..Oct force_reingest_sp=True -> Sept=0 rows, Oct=Oct 8..15
+            # Sept stale NRT MUST be swept while Sept SP and Oct 1..15 SP survive!
+            r2 = await bronze_uc.execute_global_fanout(
+                IngestRequest(
+                    shard_ids=(cerrado_tile.shard_id,),
+                    start_date=date(2025, 9, 1),
+                    end_date=date(2025, 10, 31),
+                    source_apis=(SourceAPI.ORNL_MODIS,),
+                    include_static=False,
+                    force_reingest_sp=True,
+                    run_id="run-mm-2",
+                )
+            )
+            assert r2.errors == ()
+
+            sep_after = bronze_repo.scan(
+                "bronze_compact_mask_cells",
+                filters=(pl.col("shard_id") == cerrado_tile.shard_id) & (pl.col("month") == 9),
+                expected_arrow_schema=BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA,
+            ).collect()
+            oct_after = bronze_repo.scan(
+                "bronze_compact_mask_cells",
+                filters=(pl.col("shard_id") == cerrado_tile.shard_id) & (pl.col("month") == 10),
+                expected_arrow_schema=BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA,
+            ).collect()
+            assert set(sep_after["processing_tier"].to_list()) == {"SP"}
+            assert date(2025, 9, 5) not in set(sep_after["obs_date"].to_list())
+            assert date(2025, 9, 30) in set(sep_after["obs_date"].to_list())
+            assert {date(2025, 10, d) for d in range(1, 16)}.issubset(
+                set(oct_after["obs_date"].to_list())
+            )

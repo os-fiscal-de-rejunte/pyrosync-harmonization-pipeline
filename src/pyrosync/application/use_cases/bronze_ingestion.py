@@ -38,7 +38,7 @@ from pyrosync.domain.models.enums import (
     SourceAPI,
     WorkUnitStatus,
 )
-from pyrosync.domain.models.value_objects import IngestionAudit, ShardScope
+from pyrosync.domain.models.value_objects import DateWindow, IngestionAudit, ShardScope
 from pyrosync.domain.policies.global_sharding import GLOBAL_LON_BANDS
 from pyrosync.domain.ports.checkpoints import CheckpointStorePort
 from pyrosync.domain.ports.extractors import DataExtractorPort, GlobalBatchExtractorPort
@@ -141,68 +141,40 @@ def _replace_predicate(
     return in_window & (pl.col("source_product") == product)
 
 
-_APPEEARS_NATURAL_KEY: tuple[str, ...] = (
-    "shard_id",
-    "year",
-    "h3_cell_sk",
-    "obs_date",
-    "product_id",
-    "layer_name",
-)
+_NATURAL_KEYS_BY_DATASET: dict[str, tuple[str, ...]] = {
+    "bronze_appeears_rasters": (
+        "shard_id",
+        "year",
+        "h3_cell_sk",
+        "obs_date",
+        "product_id",
+        "layer_name",
+    ),
+    "bronze_compact_mask_cells": (
+        "shard_id",
+        "tile_id",
+        "obs_date",
+        "h3_cell_sk",
+        "sensor_code",
+        "source_product",
+    ),
+}
 
 
-def _collect_unit_obs_bounds(
-    new_lf: pl.LazyFrame,
+def _unit_obs_date_bounds(
+    unit_lf: pl.LazyFrame,
     dataset_name: str,
-) -> tuple[dict[str, tuple[date, date]], dict[tuple[str, str], tuple[date, date]]]:
-    has_tile = dataset_name == "bronze_compact_mask_cells"
-    group_cols = ["source_product", "tile_id"] if has_tile else ["source_product"]
-    bounds_df = (
-        new_lf.with_columns(_bronze_obs_date_expr(dataset_name).alias("_obs_dt"))
-        .group_by(group_cols)
-        .agg(
-            pl.col("_obs_dt").min().alias("_min_dt"),
-            pl.col("_obs_dt").max().alias("_max_dt"),
-        )
-        .collect(engine="streaming")
+    fallback: DateWindow,
+) -> tuple[date, date]:
+    obs_dt = _bronze_obs_date_expr(dataset_name)
+    df = unit_lf.select(obs_dt.min().alias("_lo"), obs_dt.max().alias("_hi")).collect(
+        engine="streaming"
     )
-    prod_bounds: dict[str, tuple[date, date]] = {}
-    tile_bounds: dict[tuple[str, str], tuple[date, date]] = {}
-    for row in bounds_df.iter_rows(named=True):
-        lo, hi = row["_min_dt"], row["_max_dt"]
-        if not isinstance(lo, date) or not isinstance(hi, date):
-            continue
-        prod = str(row["source_product"])
-        if prod in prod_bounds:
-            prev_lo, prev_hi = prod_bounds[prod]
-            prod_bounds[prod] = (min(prev_lo, lo), max(prev_hi, hi))
-        else:
-            prod_bounds[prod] = (lo, hi)
-        if has_tile:
-            tile_bounds[(prod, str(row["tile_id"]).strip().lower())] = (lo, hi)
-    return prod_bounds, tile_bounds
-
-
-def _resolved_unit_window(
-    dataset_name: str,
-    unit: GlobalWorkUnit,
-    prod_bounds: Mapping[str, tuple[date, date]],
-    tile_bounds: Mapping[tuple[str, str], tuple[date, date]],
-) -> tuple[date, date, bool]:
-    norm_tile = (unit.tile_id or "").strip().lower()
-    if (
-        dataset_name == "bronze_compact_mask_cells"
-        and norm_tile
-        and not norm_tile.startswith("global")
-    ):
-        if (unit.product, norm_tile) in tile_bounds:
-            lo, hi = tile_bounds[(unit.product, norm_tile)]
-            return lo, hi, True
-        return unit.window.start, unit.window.end, False
-    if unit.product in prod_bounds:
-        lo, hi = prod_bounds[unit.product]
-        return min(unit.window.start, lo), max(unit.window.end, hi), True
-    return unit.window.start, unit.window.end, False
+    if df.height > 0:
+        lo, hi = df.row(0)
+        if isinstance(lo, date) and isinstance(hi, date):
+            return min(fallback.start, lo), max(fallback.end, hi)
+    return fallback.start, fallback.end
 
 
 def _replace_predicate_for_unit(
@@ -598,11 +570,33 @@ class BronzeIngestionUseCase:
             }
 
             if dataset_name == "bronze_appeears_rasters":
-                prod_bounds: dict[str, tuple[date, date]] = {}
-                tile_bounds: dict[tuple[str, str], tuple[date, date]] = {}
                 replace_preds: list[pl.Expr] = []
+                sp_scan_units: list[tuple[GlobalWorkUnit, tuple[date, date], pl.Expr]] = []
+            elif dataset_name == "bronze_compact_mask_cells":
+                sp_units = [u for u, _ in succeeded_entries if u.tier == ProcessingTier.SP]
+                replace_preds = [
+                    _replace_predicate(
+                        dataset_name,
+                        window_start=u.window.start,
+                        window_end=u.window.end,
+                        product=u.product,
+                        tier=u.tier,
+                        sensors=self._sensors,
+                        target_shards=u.target_shards,
+                        tile_id=u.tile_id,
+                        only_non_sp=True,
+                    )
+                    for u in sp_units
+                ]
+                sp_scan_units = [
+                    (u, (u.window.start, u.window.end), pred)
+                    for u, pred in zip(sp_units, replace_preds, strict=True)
+                ]
             else:
-                prod_bounds, tile_bounds = _collect_unit_obs_bounds(new_lf, dataset_name)
+                unit_bounds = [
+                    (u, _unit_obs_date_bounds(res[0], dataset_name, u.window))
+                    for u, res in succeeded_entries
+                ]
                 replace_preds = [
                     _replace_predicate(
                         dataset_name,
@@ -613,66 +607,37 @@ class BronzeIngestionUseCase:
                         sensors=self._sensors,
                         target_shards=u.target_shards,
                         tile_id=u.tile_id,
-                        only_non_sp=(
-                            dataset_name == "bronze_compact_mask_cells"
-                            and u.tier == ProcessingTier.SP
-                            and not has_rows
-                        ),
                     )
-                    for u, _ in succeeded_entries
-                    for w_start, w_end, has_rows in [
-                        _resolved_unit_window(dataset_name, u, prod_bounds, tile_bounds)
-                    ]
+                    for u, (w_start, w_end) in unit_bounds
+                ]
+                sp_scan_units = [
+                    (u, win, pred)
+                    for (u, win), pred in zip(unit_bounds, replace_preds, strict=True)
+                    if u.tier == ProcessingTier.SP
                 ]
 
-                # Scan existing SP candidate shard-months so empty SP clears superseded NRT rows.
-                sp_units = [u for u, _ in succeeded_entries if u.tier == ProcessingTier.SP]
-                if sp_units:
-                    sp_candidates: set[tuple[str | int, ...]] = set()
-                    for u in sp_units:
-                        w_start, w_end, _ = _resolved_unit_window(
-                            dataset_name, u, prod_bounds, tile_bounds
-                        )
-                        months = iter_month_windows(w_start, w_end)
-                        for sid in u.target_shards or target_shard_ids:
-                            for yr, mo, _ in months:
-                                sp_candidates.add(
-                                    (sid, yr, mo) if len(part_cols) == 3 else (sid, yr)
-                                )
-                    sp_only_preds = [
-                        _replace_predicate(
-                            dataset_name,
-                            window_start=w_start,
-                            window_end=w_end,
-                            product=u.product,
-                            tier=u.tier,
-                            sensors=self._sensors,
-                            target_shards=u.target_shards,
-                            tile_id=u.tile_id,
-                            only_non_sp=(
-                                dataset_name == "bronze_compact_mask_cells"
-                                and u.tier == ProcessingTier.SP
-                                and not has_rows
-                            ),
-                        )
-                        for u in sp_units
-                        for w_start, w_end, has_rows in [
-                            _resolved_unit_window(dataset_name, u, prod_bounds, tile_bounds)
-                        ]
-                    ]
-                    sp_hit_df = (
-                        self._bronze.scan_partitions(
-                            dataset_name,
-                            partition_cols=part_cols,
-                            partitions=sorted(sp_candidates),
-                            expected_arrow_schema=schema,
-                        )
-                        .filter(pl.any_horizontal(sp_only_preds).fill_null(False))
-                        .select(list(part_cols))
-                        .unique()
-                        .collect(engine="streaming")
+            if sp_scan_units:
+                sp_candidates: set[tuple[str | int, ...]] = set()
+                for u, (w_start, w_end), _ in sp_scan_units:
+                    months = iter_month_windows(w_start, w_end)
+                    for sid in u.target_shards or target_shard_ids:
+                        for yr, mo, _ in months:
+                            sp_candidates.add((sid, yr, mo) if len(part_cols) == 3 else (sid, yr))
+                sp_hit_df = (
+                    self._bronze.scan_partitions(
+                        dataset_name,
+                        partition_cols=part_cols,
+                        partitions=sorted(sp_candidates),
+                        expected_arrow_schema=schema,
                     )
-                    touched_parts.update(tuple(row) for row in sp_hit_df.iter_rows())
+                    .filter(
+                        pl.any_horizontal([pred for _, _, pred in sp_scan_units]).fill_null(False)
+                    )
+                    .select(list(part_cols))
+                    .unique()
+                    .collect(engine="streaming")
+                )
+                touched_parts.update(tuple(row) for row in sp_hit_df.iter_rows())
 
             if not touched_parts:
                 continue
@@ -684,15 +649,20 @@ class BronzeIngestionUseCase:
                 partitions=sorted_parts,
                 expected_arrow_schema=schema,
             )
-            if dataset_name == "bronze_appeears_rasters":
-                if touched_df.is_empty():
-                    preserved_lf = existing_lf
-                else:
-                    anti_keys = new_lf.select(list(_APPEEARS_NATURAL_KEY)).unique()
-                    preserved_lf = existing_lf.join(
-                        anti_keys,
-                        on=list(_APPEEARS_NATURAL_KEY),
+            nat_key = _NATURAL_KEYS_BY_DATASET.get(dataset_name)
+            if nat_key is not None:
+                preserved_lf = (
+                    existing_lf
+                    if touched_df.is_empty()
+                    else existing_lf.join(
+                        new_lf.select(list(nat_key)).unique(),
+                        on=list(nat_key),
                         how="anti",
+                    )
+                )
+                if replace_preds:
+                    preserved_lf = preserved_lf.filter(
+                        ~pl.any_horizontal(replace_preds).fill_null(False)
                     )
             else:
                 preserved_lf = existing_lf.filter(
