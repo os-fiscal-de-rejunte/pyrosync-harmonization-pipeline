@@ -18,6 +18,7 @@ from backend.banco import consulta
 from backend.calendario import consultar as consultar_calendario
 from backend.cenario import calcular_cenario
 from backend.geografia import paises
+from backend.monitoramento import recentes_em_cache
 from backend.pontos_firms import consultar_pontos
 from backend.previsao_global import prever as prever_global
 
@@ -378,6 +379,15 @@ def focos_firms(
     limite: int = Query(350, ge=1, le=1000),
 ):
     return consultar_pontos(inicio, fim, pais, area, regiao, sensor, limite, REGIOES_DETALHADAS)
+
+
+@app.get("/api/focos-recentes")
+def focos_recentes(
+    pais: str = Query(min_length=2, max_length=120),
+    regiao: str | None = Query(default=None, max_length=120),
+    depois: str | None = Query(default=None, pattern=r"^[0-9a-f]{32}$"),
+):
+    return recentes_em_cache(pais, regiao, 500, REGIOES_DETALHADAS, depois)
 
 
 class PedidoCenario(BaseModel):
