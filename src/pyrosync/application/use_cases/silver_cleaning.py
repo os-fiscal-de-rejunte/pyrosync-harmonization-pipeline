@@ -14,6 +14,7 @@ from pyrosync.application.dto.requests import CleanRequest
 from pyrosync.application.dto.results import LayerExecutionSummary, PartitionCommitResult
 from pyrosync.domain.contracts.arrow_schemas import (
     BRONZE_APPEEARS_ARROW_SCHEMA,
+    BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA,
     BRONZE_FIRMS_ARROW_SCHEMA,
     BRONZE_MASK_PIXELS_ARROW_SCHEMA,
     BRONZE_POWER_ARROW_SCHEMA,
@@ -133,9 +134,46 @@ class SilverCleaningUseCase:
                         filters=part_filter,
                         expected_arrow_schema=BRONZE_MASK_PIXELS_ARROW_SCHEMA,
                     )
-                    combined_masks_lf = pl.concat([ornl_lf, cmr_lf], how="vertical")
-                    valid_lf, q_lf = self._transformers["masks"].transform(
-                        combined_masks_lf, run_id
+                    compact_lf = self._bronze.scan(
+                        "bronze_compact_mask_cells",
+                        filters=part_filter,
+                        expected_arrow_schema=BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA,
+                    )
+                    pixel_lf = pl.concat([ornl_lf, cmr_lf], how="vertical")
+                    has_pixels = not pixel_lf.limit(1).collect(engine="streaming").is_empty()
+                    has_compact = not compact_lf.limit(1).collect(engine="streaming").is_empty()
+                    valid_parts: list[pl.LazyFrame] = []
+                    q_parts: list[pl.LazyFrame] = []
+                    if has_pixels or not has_compact:
+                        pix_valid, pix_q = self._transformers["masks"].transform(pixel_lf, run_id)
+                        valid_parts.append(pix_valid)
+                        q_parts.append(pix_q)
+                    if has_compact:
+                        cmp_valid, cmp_q = self._transformers["masks"].transform(compact_lf, run_id)
+                        valid_parts.append(cmp_valid)
+                        q_parts.append(cmp_q)
+                    valid_lf = (
+                        pl.concat(valid_parts, how="vertical")
+                        if len(valid_parts) > 1
+                        else valid_parts[0]
+                    )
+                    if has_pixels and has_compact:
+                        valid_lf = valid_lf.sort("ingested_at_utc").unique(
+                            subset=[
+                                "shard_id",
+                                "year",
+                                "month",
+                                "obs_date",
+                                "h3_cell_sk",
+                                "sensor_code",
+                                "processing_tier",
+                            ],
+                            keep="last",
+                        )
+                    q_lf = (
+                        pl.concat(q_parts, how="diagonal_relaxed")
+                        if len(q_parts) > 1
+                        else q_parts[0]
                     )
                     q_rows = self._quarantine.write_quarantine(
                         q_lf, "silver_observation_masks", run_id

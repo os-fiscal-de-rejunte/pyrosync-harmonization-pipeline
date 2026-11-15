@@ -70,6 +70,70 @@ def _parse_iso_utc(raw: str) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
+async def search_cmr_granules(
+    search_client: ResilientHttpClient,
+    cmr_base_url: str,
+    product: str,
+    bbox: BoundingBox,
+    window: DateWindow,
+) -> list[GranuleRef]:
+    """Queries CMR granules.json strictly using stateless CMR-Search-After headers."""
+    short_name = product.split(".", 1)[0]
+    temporal = f"{window.start.isoformat()}T00:00:00Z,{window.end.isoformat()}T23:59:59Z"
+    params: dict[str, str | int] = {
+        "short_name": short_name,
+        "bounding_box": bbox.as_csv_bbox(),
+        "temporal": temporal,
+        "page_size": 2000,
+    }
+
+    granules: list[GranuleRef] = []
+    headers: dict[str, str] = {}
+    seen_cursors: set[str] = set()
+    base = cmr_base_url.rstrip("/")
+
+    while True:
+        resp = await search_client.get(
+            f"{base}/search/granules.json",
+            params=params,
+            headers=headers,
+            tokens=1.0,
+        )
+        payload = resp.json()
+        entries = payload.get("feed", {}).get("entry", [])
+        if not isinstance(entries, list) or not entries:
+            break
+
+        for entry in entries:
+            links = entry.get("links", [])
+            dl_url = _select_download_url(links) if isinstance(links, list) else None
+            if dl_url is None:
+                continue
+            granule_id = str(entry.get("producer_granule_id") or entry.get("title") or entry["id"])
+            tile_match = _TILE_ID_RE.search(granule_id)
+            tile_id = (
+                f"h{tile_match.group(1)}v{tile_match.group(2)}".lower() if tile_match else None
+            )
+            granules.append(
+                GranuleRef(
+                    granule_id=granule_id,
+                    short_name=short_name,
+                    download_url=dl_url,
+                    time_start=_parse_iso_utc(str(entry["time_start"])),
+                    time_end=_parse_iso_utc(str(entry["time_end"])),
+                    tile_id=tile_id,
+                )
+            )
+
+        cursor = resp.headers.get("CMR-Search-After")
+        if not cursor or cursor in seen_cursors:
+            break
+        seen_cursors.add(cursor)
+        headers = {"CMR-Search-After": cursor}
+
+    return granules
+
+
 def _pair_key(short_name: str, time_start: datetime) -> tuple[str, datetime]:
     prefix = short_name.upper()[:3]
     return prefix, time_start.astimezone(UTC).replace(microsecond=0)
@@ -108,61 +172,9 @@ class CmrLpDaacExtractor(DataExtractorPort):
         window: DateWindow,
     ) -> list[GranuleRef]:
         """Queries CMR granules.json strictly using stateless CMR-Search-After headers."""
-        short_name = product.split(".", 1)[0]
-        temporal = f"{window.start.isoformat()}T00:00:00Z,{window.end.isoformat()}T23:59:59Z"
-        params: dict[str, str | int] = {
-            "short_name": short_name,
-            "bounding_box": bbox.as_csv_bbox(),
-            "temporal": temporal,
-            "page_size": 2000,
-        }
-
-        granules: list[GranuleRef] = []
-        headers: dict[str, str] = {}
-        seen_cursors: set[str] = set()
-
-        while True:
-            resp = await self._search_client.get(
-                f"{self._cmr_base_url}/search/granules.json",
-                params=params,
-                headers=headers,
-                tokens=1.0,
-            )
-            payload = resp.json()
-            entries = payload.get("feed", {}).get("entry", [])
-            if not isinstance(entries, list) or not entries:
-                break
-
-            for entry in entries:
-                links = entry.get("links", [])
-                dl_url = _select_download_url(links) if isinstance(links, list) else None
-                if dl_url is None:
-                    continue
-                granule_id = str(
-                    entry.get("producer_granule_id") or entry.get("title") or entry["id"]
-                )
-                tile_match = _TILE_ID_RE.search(granule_id)
-                tile_id = (
-                    f"h{tile_match.group(1)}v{tile_match.group(2)}".lower() if tile_match else None
-                )
-                granules.append(
-                    GranuleRef(
-                        granule_id=granule_id,
-                        short_name=short_name,
-                        download_url=dl_url,
-                        time_start=_parse_iso_utc(str(entry["time_start"])),
-                        time_end=_parse_iso_utc(str(entry["time_end"])),
-                        tile_id=tile_id,
-                    )
-                )
-
-            cursor = resp.headers.get("CMR-Search-After")
-            if not cursor or cursor in seen_cursors:
-                break
-            seen_cursors.add(cursor)
-            headers = {"CMR-Search-After": cursor}
-
-        return granules
+        return await search_cmr_granules(
+            self._search_client, self._cmr_base_url, product, bbox, window
+        )
 
     async def extract_partition(
         self,

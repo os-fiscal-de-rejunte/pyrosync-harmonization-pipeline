@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -25,7 +26,14 @@ from pyrosync.infrastructure.decoders._common import (
     infer_sensor_code,
     shard_polygon_mask,
 )
-from pyrosync.infrastructure.decoders.sinusoidal_proj import sinusoidal_grid_latlon
+from pyrosync.infrastructure.decoders.modis_mask_decoder import (
+    aggregate_arrays_to_compact_cells,
+    normalize_mask_cube,
+)
+from pyrosync.infrastructure.decoders.sinusoidal_proj import (
+    SinusoidalH3LutStore,
+    sinusoidal_grid_latlon,
+)
 
 _TILE_RE = re.compile(r"h(\d{2})v(\d{2})", re.IGNORECASE)
 _JULIAN_RE = re.compile(r"A(\d{4})(\d{3})")
@@ -217,15 +225,17 @@ class Hdf5ViirsDecoder(RasterSwathDecoderPort):
         *,
         obs_date: date | None = None,
     ) -> pl.LazyFrame:
-        """Decodes VNP14A1 / VJ114A1 / VJ214A1 L3 gridded HDF5 granules."""
+        """Decodes VNP14A1 / VJ114A1 / VJ214A1 L3 gridded HDF5 granules (2D or 3D multi-band)."""
         with _open_scientific_datasets(blob_path) as (arrays, attrs):
             fire_ds = _pick_dataset(arrays, ("firemask", "fire mask", "fire_mask"))
             if fire_ds is None:
                 raise PyroSyncError(f"Missing FireMask dataset in L3 granule {blob_path}")
-            fire_arr, _ = fire_ds
-            nrows, ncols = fire_arr.shape[-2], fire_arr.shape[-1]
-            if fire_arr.ndim == 3:
-                fire_arr = fire_arr[0]
+            fire_cube = normalize_mask_cube(np.asarray(fire_ds[0]))
+            n_bands, nrows, ncols = (
+                int(fire_cube.shape[0]),
+                int(fire_cube.shape[1]),
+                int(fire_cube.shape[2]),
+            )
 
             h_tile, v_tile = _parse_tile_hv(blob_path, attrs, audit.partition_key)
             resolved_date = (
@@ -241,29 +251,94 @@ class Hdf5ViirsDecoder(RasterSwathDecoderPort):
                 return empty_bronze_lazyframe(BRONZE_MASK_PIXELS_ARROW_SCHEMA)
 
             qa_ds = _pick_dataset(arrays, ("qa", "algorithm qa", "algorithm_qa", "qa_raw"))
-            qa_flat = (
-                (qa_ds[0][0] if qa_ds[0].ndim == 3 else qa_ds[0])
-                .ravel()[aoi_mask]
-                .astype(np.uint32)
-                if qa_ds is not None
-                else np.zeros(int(np.sum(aoi_mask)), dtype=np.uint32)
-            )
+            qa_cube = normalize_mask_cube(np.asarray(qa_ds[0])) if qa_ds is not None else None
             frp_ds = _pick_dataset(arrays, ("maxfrp", "max_frp", "fp_power"))
-            if frp_ds is not None and frp_ds[0].ndim == 3:
-                frp_ds = (frp_ds[0][0], frp_ds[1])
-            frp_series = _extract_valid_frp(frp_ds, aoi_mask, int(np.sum(aoi_mask)))
-
-            df = _build_mask_dataframe(
-                shard=shard,
-                obs_date=resolved_date,
-                sensor_code=infer_sensor_code(product),
-                lats=lat_2d.ravel()[aoi_mask],
-                lons=lon_2d.ravel()[aoi_mask],
-                fire_mask=fire_arr.ravel()[aoi_mask].astype(np.uint8),
-                qa_raw=qa_flat,
-                max_frp_series=frp_series,
+            frp_cube = (
+                (normalize_mask_cube(np.asarray(frp_ds[0])), frp_ds[1])
+                if frp_ds is not None
+                else None
             )
-            return attach_audit_and_align(df.lazy(), audit, BRONZE_MASK_PIXELS_ARROW_SCHEMA)
+
+            valid_lats = lat_2d.ravel()[aoi_mask]
+            valid_lons = lon_2d.ravel()[aoi_mask]
+            n_valid = int(np.sum(aoi_mask))
+            sensor_code = infer_sensor_code(product)
+
+            frames: list[pl.LazyFrame] = []
+            for b in range(n_bands):
+                band_date = resolved_date + timedelta(days=b)
+                if qa_cube is not None:
+                    qa_slice = qa_cube[b] if b < qa_cube.shape[0] else qa_cube[0]
+                    qa_flat = qa_slice.ravel()[aoi_mask].astype(np.uint32)
+                else:
+                    qa_flat = np.zeros(n_valid, dtype=np.uint32)
+                band_frp_tuple = (
+                    (
+                        frp_cube[0][b] if b < frp_cube[0].shape[0] else frp_cube[0][0],
+                        frp_cube[1],
+                    )
+                    if frp_cube is not None
+                    else None
+                )
+                frp_series = _extract_valid_frp(band_frp_tuple, aoi_mask, n_valid)
+                df = _build_mask_dataframe(
+                    shard=shard,
+                    obs_date=band_date,
+                    sensor_code=sensor_code,
+                    lats=valid_lats,
+                    lons=valid_lons,
+                    fire_mask=fire_cube[b].ravel()[aoi_mask].astype(np.uint8),
+                    qa_raw=qa_flat,
+                    max_frp_series=frp_series,
+                )
+                frames.append(
+                    attach_audit_and_align(df.lazy(), audit, BRONZE_MASK_PIXELS_ARROW_SCHEMA)
+                )
+
+            return pl.concat(frames, how="vertical_relaxed") if len(frames) > 1 else frames[0]
+
+    def decode_file_compact(
+        self,
+        blob_path: Path,
+        *,
+        tile_id: str,
+        product: str,
+        audit: IngestionAudit,
+        lut_store: SinusoidalH3LutStore,
+        grid_resolution: int = 6,
+        obs_date: date | None = None,
+        target_shards: Sequence[str] = (),
+    ) -> pl.LazyFrame:
+        """Decodes L3 HDF5/NetCDF4 tile directly into compact H3 Bronze cells via LUT."""
+        with _open_scientific_datasets(blob_path) as (arrays, attrs):
+            fire_ds = _pick_dataset(arrays, ("firemask", "fire mask", "fire_mask"))
+            if fire_ds is None:
+                raise PyroSyncError(f"Missing FireMask dataset in L3 granule {blob_path}")
+            qa_ds = _pick_dataset(arrays, ("qa", "algorithm qa", "algorithm_qa", "qa_raw"))
+            frp_ds = _pick_dataset(arrays, ("maxfrp", "max_frp", "fp_power"))
+            frp_fill: float | None = None
+            if frp_ds is not None:
+                raw_fill = frp_ds[1].get("_FillValue")
+                if raw_fill is not None:
+                    frp_fill = float(np.asarray(raw_fill).flat[0])
+            resolved_date = (
+                obs_date
+                or _parse_obs_date(blob_path, attrs, audit.partition_key)
+                or audit.ingested_at_utc.date()
+            )
+            return aggregate_arrays_to_compact_cells(
+                fire_arr=fire_ds[0],
+                qa_arr=qa_ds[0] if qa_ds is not None else None,
+                frp_arr=frp_ds[0] if frp_ds is not None else None,
+                frp_fill_value=frp_fill,
+                tile_id=tile_id,
+                product=product,
+                start_obs_date=resolved_date,
+                audit=audit,
+                lut_store=lut_store,
+                grid_resolution=grid_resolution,
+                target_shards=target_shards,
+            )
 
     def decode_swath_pair(
         self,
