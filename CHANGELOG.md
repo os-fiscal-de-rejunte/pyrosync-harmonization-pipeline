@@ -1,0 +1,75 @@
+# Changelog
+
+## 1.0.0 (2026-11-15)
+
+
+### ✨ Features
+
+* **api:** add cmr lpdaac, appeears extractors, and factory ([d92f653](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/d92f6538cb396f6f1a817ff6b22a0c34dfce4e13))
+* **api:** add copernicus dem, mpc land, and annual mod44b extractors ([e949f1c](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/e949f1c47c83426e9ea524a09ac90f4d447c996b))
+* **api:** add earthdata redirect auth and appeears token provider ([a7002f0](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/a7002f08c6b69aa8303f7d7ca582e8f75c9626a3))
+* **api:** add firms, power, and ornl modis async extractors ([ad01d97](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/ad01d974f0372c366f3f01c6ff3c725fbd6c17bf))
+* **api:** add mpc cog modis and cmr viirs compact mask extractors ([173339f](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/173339fbae9d2899f81144862391fdb6172817e8))
+* **api:** add nasa auth, resilient http, decoders, and 5 extractors ([a36664e](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/a36664e884a773089b83bd5cb4db8699bb734141))
+* **api:** add power s3 zarr and ges disc merra2 weather extractors ([5ff8aec](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/5ff8aec53b655482e5f2435504efd24a651ded56))
+* **api:** add weighted token bucket and resilient httpx client ([307b9fb](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/307b9fbee03abe60fb376cc4b2216d22b915f0a1))
+* **data:** cut over region_id to shard_id and conformed res6 schemas ([e50b558](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/e50b558d00277f281183e997900214fbb1f7cbcc))
+* **data:** implement sinusoidal projection and power/ornl decoders ([5e29084](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/5e2908426aaf7bc3f156ff99c9314f98aa229dc1))
+* **data:** implement viirs hdf5 and appeears geotiff decoders ([3b96a44](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/3b96a44b7a4ff434dda3c1f72de2b44933aa824e))
+* **infra:** add neon postgres medallion sync and cli command ([510d74a](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/510d74a40d5932bff30bda9d406ef90190d59407))
+* **infra:** add planetary shard manifest, settings, and optional deps ([6ab3eb4](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/6ab3eb44b3662434c213ccc65fff492a34b5e999))
+* **infra:** add pydantic settings and yaml config loaders ([8acca20](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/8acca20fd3ad39a3fec0a619161f048ebd7e4292))
+* **infra:** add quarantine sink and sha256 raw blob store ([aacb519](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/aacb519c2d5c8efa49c596beb014321963b1d1df))
+* **infra:** add s3 store, csv copy, ttl hot sink, and drift recreate ([05cac13](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/05cac13ca6973e1b9b2af1f59f36ec128f85b78f))
+* **infra:** add sqlite wal store and structlog telemetry ([1d869d6](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/1d869d6a5503d5cc5ddad6f37a889efc87cdeebc))
+* **infra:** add sqlite wal tile ledger and continental appeears cursor ([b92c376](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/b92c37608671dbfd4e27013c262a30289f0ef668))
+* **infra:** add yaml config, atomic parquet, sqlite, and telemetry ([c736931](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/c736931da4521be249b86132d6a89b433d0f0cab))
+* **infra:** implement atomic partitioned parquet repository ([a676d28](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/a676d2805e2882b3750986ee51a81dfdc1569f4a))
+* **model:** add arrow schemas, pandera contracts, and lazy validator ([93d6dc1](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/93d6dc1582a38ed5aebf28f8a7ebfc6ece83f4c4))
+* **model:** add causal sparse-ring ml features and gold ml use case ([b3bf074](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/b3bf0742fef3da80701e3fac1e46fcd0357de5ef))
+* **model:** add domain exceptions, enums, value objects, and entities ([d4488cb](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/d4488cb37d70e7885fb5f962c7de6a105dc31d88))
+* **model:** add rolling-halo st-dbscan and unclustered strategies ([c16c97e](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/c16c97e15eabf3aefd04bc483678563b777a3333))
+* **model:** add scientific policies and h3 spatial poly helper ([b3a465d](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/b3a465d875dee5fa2b6744ba91572b387c9719b2))
+* **model:** define segregated hexagonal domain ports ([b87948a](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/b87948a017204f1aabe3e97da544f9acdb85ad5b))
+* **model:** establish core domain contracts and yaml configurations ([0e94cdf](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/0e94cdf287e8130902c1dd76625c1de4094e3da1))
+* **model:** implement h3 grid, sp/nrt, and frp strategies ([2fce423](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/2fce423f8380afa9326cd1eb0c253af1dfc59d91))
+* **pipeline:** add annotated typer cli and console script entrypoint ([dc9b979](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/dc9b9796a1fa459c987c9f6fe9b7ed4797052cf8))
+* **pipeline:** add application request, plan, and result dtos ([e1cd8bd](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/e1cd8bd209ef9999d933a0240950bf87bd4f18ba))
+* **pipeline:** add bronze ingestion and silver cleaning use cases ([1d5db7d](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/1d5db7d0246fa7b5edb362bbbf7bf36aa4f65326))
+* **pipeline:** add end-to-end medallion pipeline runner ([675f185](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/675f185e42335403009f6abf0362a828f7637ee4))
+* **pipeline:** add geospan, shard specs, and h3 sharding policies ([4c6a605](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/4c6a6051895d1f133d829b88fd7551b9902951cc))
+* **pipeline:** add global firms fanout, shard planner, and partitionby ([97eb495](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/97eb49536dc3a9399708f2cd0d3259b2836edff9))
+* **pipeline:** add gold dimension builder and single-copy sentinels ([192b472](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/192b472c3c519d9c5831aedf16ab51671745a329))
+* **pipeline:** add gold harmonization and sp backfill use cases ([d92481f](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/d92481fada83ad8632c6621358a4ae66ee014766))
+* **pipeline:** add halo st-dbscan and depth-1 neighbor reconciliation ([cd21170](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/cd21170427f50b10d7c59c9901eda63fc2c4651d))
+* **pipeline:** add land shard registry and shape-keyed sinusoidal lut ([f26fd6a](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/f26fd6a7c1060fa3bfce9c3563f3d1cedd7414a3))
+* **pipeline:** add partition planner, watermark, and async dispatcher ([a5337be](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/a5337bea29f80951c7afd43a67acd8ca241b6738))
+* **pipeline:** add planetary sharding, tile ledger, and sync ports ([76baaf7](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/76baaf745f055df550ac9021faa8f2da99021f5b))
+* **pipeline:** add two-stage streaming gold dimensions and lon wrap ([bc3eafd](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/bc3eafd168fcec3cbfb7175e988b6846c449bc53))
+* **pipeline:** complete silver, gold, cli, e2e tests, and docs ([acb195f](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/acb195fb9bd8433a8a2b65562e395f374e32eaf1))
+* **pipeline:** implement silver firms and masks transformers ([ba702be](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/ba702befd57bd49837db9859c9733274319c1848))
+* **pipeline:** implement silver weather and land transformers ([fb0ab1f](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/fb0ab1fb8e9a63652f136558ad6e9fad9f168c6f))
+* **pipeline:** scale Medallion harmonization pipeline to planetary H3 shards and ML feature mart ([66f32e6](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/66f32e683502cbb7a301b5d19dc95c34b51a8237))
+* **pipeline:** wire composition root container across all layers ([0d2d2d5](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/0d2d2d5c0dca35593989f99bc7efc93642eae792))
+* **pipeline:** wire planetary container, cli options, and e2e tests ([b061215](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/b0612159809fafcfeb1180ba6b0ca90bd64785c4))
+
+
+### 🐛 Fixes
+
+* **api:** align land fallback obs_date, cmr hdf4 path, and s3 bucket ([48a6615](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/48a6615c587d552627e5e427f82032410fdfdc61))
+* **api:** defer tile ledger commits and handle numpy fill values ([cb3bb53](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/cb3bb5357f8c793b07af7e8474bd2460b0341c3a))
+* **api:** query nasa power regional one parameter per request ([5a33c6d](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/5a33c6de36f8c3ebb2639b60118a26d0681a224f))
+* **api:** roll back tile granule claims on task cancellation ([84e9413](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/84e9413b4eaeb743f8dbe5515facd7b918f1dd0b))
+* **infra:** add boto3 extra, use scan_partitions, and map uint16 ([16ee71d](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/16ee71d096c6c6c4ed88e2c399f31f08a7a95cf7))
+* **infra:** fail fast on grid resolution mismatch in container ([18b2f96](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/18b2f967e5c25d90c2259fe1a8c66884db2c0415))
+* **pipeline:** guard gold h3 parents when grid resolution below six ([b7ccbc7](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/b7ccbc7193b4da452f231b1ef196c0e3a73f2b73))
+* **pipeline:** scope firms band predicates and mask window bounds ([5ec7675](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/5ec76755ce94dd3c32da8da4249d2176e6f76812))
+* **pipeline:** split wide longitude boxes before h3 polygon lookup ([2e4d470](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/2e4d47011d33586f346e774870a8435d70c1accb))
+* **pipeline:** tie-break halo keys, retire 0-row ml, and cli parity ([246b063](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/246b063be57b359fbc4de74748077aba515de268))
+* **pipeline:** use anti-join masks and per-unit window bounds ([030ed6a](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/030ed6ab491695b508e9137234f280283fbe4b77))
+* **pipeline:** wire global planner, product dispatch, and tile safety ([5d5c5d4](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/5d5c5d4f280300adcc7aa50ea75d129ec7982b5e))
+
+
+### 📝 Docs
+
+* **pipeline:** add architecture docs, adrs, dictionary, and readme ([27e33f8](https://github.com/os-fiscal-de-rejunte/pyrosync-harmonization-pipeline/commit/27e33f892a35f178d666c14cd999e6bb28363f2d))
