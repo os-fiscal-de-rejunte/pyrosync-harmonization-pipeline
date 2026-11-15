@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Awaitable, Callable
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,8 @@ import respx
 from rasterio.transform import from_origin
 from typer.testing import CliRunner
 
+import pyrosync.cli.main as cli_main
+import pyrosync.infrastructure.config.container as container_mod
 from pyrosync.application.dto.requests import RunPipelineRequest
 from pyrosync.cli.main import app
 from pyrosync.domain.contracts.arrow_schemas import (
@@ -50,6 +53,7 @@ from pyrosync.domain.contracts.gold_contracts import (
 from pyrosync.domain.exceptions import ConfigurationError
 from pyrosync.domain.models.enums import SourceAPI
 from pyrosync.infrastructure.config.container import build_container
+from pyrosync.infrastructure.http.token_bucket import TokenBucketRateLimiter
 from pyrosync.infrastructure.persistence.parquet_repository import (
     AtomicPartitionedParquetRepository,
 )
@@ -57,8 +61,29 @@ from pyrosync.infrastructure.persistence.parquet_repository import (
 _RUNNER = CliRunner()
 
 
-async def _instant_sleep(_: float) -> None:
-    return None
+def _install_virtual_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[float], Awaitable[None]]:
+    t_now = [0.0]
+
+    async def _fast_sleep(seconds: float) -> None:
+        t_now[0] += max(0.0, seconds)
+
+    orig_limiter = TokenBucketRateLimiter
+
+    def _make_limiter(
+        capacity: float,
+        refill_rate_per_sec: float,
+        **kwargs: Any,
+    ) -> TokenBucketRateLimiter:
+        return orig_limiter(
+            capacity,
+            refill_rate_per_sec,
+            **{**kwargs, "now_fn": lambda: t_now[0], "sleep_fn": _fast_sleep},
+        )
+
+    monkeypatch.setattr(container_mod, "TokenBucketRateLimiter", _make_limiter)
+    return _fast_sleep
 
 
 def _write_e2e_configs(cfg_dir: Path, *, repo_root: Path) -> None:
@@ -71,11 +96,15 @@ def _write_e2e_configs(cfg_dir: Path, *, repo_root: Path) -> None:
         (repo_root / "configs" / "harmonization.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
-    (cfg_dir / "regions.yaml").write_text(
+    (cfg_dir / "shards.yaml").write_text(
         "\n".join(
             [
-                "regions:",
-                "  - region_id: cerrado_mini",
+                "shard_resolution: 1",
+                "grid_resolution: 6",
+                "detection_h3_resolution: 7",
+                "sub_h3_resolution: 8",
+                "aoi_presets:",
+                "  cerrado_mini:",
                 "    display_name: Cerrado Mini E2E",
                 "    bbox:",
                 "      west: -46.25",
@@ -90,8 +119,6 @@ def _write_e2e_configs(cfg_dir: Path, *, repo_root: Path) -> None:
                 "          - [-45.10, -8.65]",
                 "          - [-46.25, -8.65]",
                 "          - [-46.25, -9.40]",
-                "    h3_resolution: 7",
-                "    sub_h3_resolution: 8",
                 "    timezone_iana: America/Sao_Paulo",
                 "    fire_season_months: [8, 9, 10]",
                 "",
@@ -297,7 +324,7 @@ def _install_five_api_mocks(
     ).mock(side_effect=_firms_avail)
     respx.get(firms_area_re).mock(side_effect=_firms_area)
 
-    # 2. NASA POWER daily regional GeoJSON across all MERRA-2 cells covering cerrado_mini
+    # 2. NASA POWER daily GeoJSON across MERRA-2 cells covering target shard
     def _power_regional(_: httpx.Request) -> httpx.Response:
         dates = [f"202509{day:02d}" for day in range(8, 14)]
         parameter_block = {
@@ -552,20 +579,23 @@ async def test_e2e_five_api_medallion_pipeline_via_container_and_gold_contracts(
         state=state,
     )
 
+    fast_sleep = _install_virtual_clock(monkeypatch)
     container = build_container(
         data_dir=data_dir,
         config_dir=cfg_dir,
         appeears_initial_poll_seconds=0.0,
         appeears_max_poll_seconds=0.0,
-        sleep_fn=_instant_sleep,
+        sleep_fn=fast_sleep,
     )
     try:
         assert set(container.extractor_factory.supported_apis()) == set(SourceAPI)
+        assert [s.shard_id for s in container.shards] == ["81817ffffffffff"]
+        shard_id = container.shards[0].shard_id
         report = await container.pipeline_runner.run(
             RunPipelineRequest(
                 start_date=date(2025, 9, 8),
                 end_date=date(2025, 9, 13),
-                region_ids=("cerrado_mini",),
+                shard_ids=(shard_id,),
                 run_id="e2e-run-1",
             ),
             today=date(2025, 9, 17),
@@ -640,14 +670,14 @@ async def test_e2e_five_api_medallion_pipeline_via_container_and_gold_contracts(
             RunPipelineRequest(
                 start_date=date(2025, 9, 8),
                 end_date=date(2025, 9, 13),
-                region_ids=("cerrado_mini",),
+                shard_ids=(shard_id,),
                 run_id="e2e-run-2",
             ),
             today=date(2025, 9, 17),
         )
         assert report2.succeeded
         assert report2.bronze.units_skipped == 4
-        assert report2.bronze.units_succeeded == 7
+        assert report2.bronze.units_succeeded == report.bronze.units_succeeded - 4
         assert report2.silver.total_rows_written == report.silver.total_rows_written
         assert report2.gold.total_rows_written == report.gold.total_rows_written
         fact_det_rerun = container.gold_repo.scan(
@@ -682,13 +712,24 @@ def test_e2e_cli_lifecycle_ingest_clean_harmonize_reconcile_sp_and_inspect_water
     )
 
     # 1. Offline inspect-watermarks + missing credentials rejection on ingest
+    fast_sleep = _install_virtual_clock(monkeypatch)
+    monkeypatch.setattr(
+        cli_main,
+        "build_container",
+        lambda **kwargs: build_container(
+            **kwargs,
+            sleep_fn=fast_sleep,
+            appeears_initial_poll_seconds=0.0,
+            appeears_max_poll_seconds=0.0,
+        ),
+    )
     monkeypatch.delenv("FIRMS_MAP_KEY", raising=False)
     res_inspect_empty = _RUNNER.invoke(
         app,
         [
             "inspect-watermarks",
-            "--region",
-            "cerrado_mini",
+            "--shard",
+            "81817ffffffffff",
             "--data-dir",
             str(data_dir),
             "--config-dir",
@@ -705,8 +746,8 @@ def test_e2e_cli_lifecycle_ingest_clean_harmonize_reconcile_sp_and_inspect_water
             "2025-09-08",
             "--end-date",
             "2025-09-13",
-            "--region",
-            "cerrado_mini",
+            "--shard",
+            "81817ffffffffff",
             "--data-dir",
             str(data_dir),
             "--config-dir",
@@ -728,8 +769,8 @@ def test_e2e_cli_lifecycle_ingest_clean_harmonize_reconcile_sp_and_inspect_water
             "2025-09-08",
             "--end-date",
             "2025-09-13",
-            "--region",
-            "cerrado_mini",
+            "--shard",
+            "81817ffffffffff",
             "--data-dir",
             str(data_dir),
             "--config-dir",
@@ -748,8 +789,8 @@ def test_e2e_cli_lifecycle_ingest_clean_harmonize_reconcile_sp_and_inspect_water
             "2025-09-08",
             "--end-date",
             "2025-09-13",
-            "--region",
-            "cerrado_mini",
+            "--shard",
+            "81817ffffffffff",
             "--data-dir",
             str(data_dir),
             "--config-dir",
@@ -766,8 +807,8 @@ def test_e2e_cli_lifecycle_ingest_clean_harmonize_reconcile_sp_and_inspect_water
             "2025-09-08",
             "--end-date",
             "2025-09-13",
-            "--region",
-            "cerrado_mini",
+            "--shard",
+            "81817ffffffffff",
             "--spatial-strategy",
             "st_dbscan",
             "--data-dir",
@@ -783,8 +824,8 @@ def test_e2e_cli_lifecycle_ingest_clean_harmonize_reconcile_sp_and_inspect_water
         app,
         [
             "inspect-watermarks",
-            "--region",
-            "cerrado_mini",
+            "--shard",
+            "81817ffffffffff",
             "--data-dir",
             str(data_dir),
             "--config-dir",
@@ -817,8 +858,8 @@ def test_e2e_cli_lifecycle_ingest_clean_harmonize_reconcile_sp_and_inspect_water
         app,
         [
             "reconcile-sp",
-            "--region",
-            "cerrado_mini",
+            "--shard",
+            "81817ffffffffff",
             "--lookback-days",
             "10",
             "--as-of-date",
@@ -856,8 +897,8 @@ def test_e2e_cli_lifecycle_ingest_clean_harmonize_reconcile_sp_and_inspect_water
         app,
         [
             "inspect-watermarks",
-            "--region",
-            "cerrado_mini",
+            "--shard",
+            "81817ffffffffff",
             "--data-dir",
             str(data_dir),
             "--config-dir",
@@ -877,8 +918,8 @@ def test_e2e_cli_lifecycle_ingest_clean_harmonize_reconcile_sp_and_inspect_water
             "2025-09-08",
             "--end-date",
             "2025-09-10",
-            "--region",
-            "cerrado_mini",
+            "--shard",
+            "81817ffffffffff",
             "--spatial-strategy",
             "h3_grid",
             "--data-dir",
@@ -923,11 +964,8 @@ async def test_container_loads_real_repo_configs_and_closes_cleanly(
         require_credentials=False,
     )
     try:
-        assert [r.region_id for r in container.regions] == [
-            "cerrado_matopiba",
-            "pantanal_basin",
-            "california_sierra",
-        ]
+        assert len(container.shards) == 9
+        assert all(s.shard_resolution == 1 for s in container.shards)
         assert len(container.sensors) == 5
         assert container.has_firms_credentials is False
         assert SourceAPI.POWER in container.extractor_factory.supported_apis()

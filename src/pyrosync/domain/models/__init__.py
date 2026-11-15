@@ -1,11 +1,13 @@
 """Domain models package."""
 
 from pyrosync.domain.models.entities import (
+    AoiPresetSpec,
+    GlobalWorkUnit,
     GranuleRef,
     PartitionWatermark,
-    RegionSpec,
     SensorEpoch,
     SensorSpec,
+    SpatialShardSpec,
 )
 from pyrosync.domain.models.enums import (
     DiurnalWindow,
@@ -24,30 +26,36 @@ from pyrosync.domain.models.manifests import (
 from pyrosync.domain.models.value_objects import (
     BoundingBox,
     DateWindow,
+    GeoSpan,
+    GoldBuildResult,
     IngestionAudit,
-    PartitionScope,
+    ShardScope,
     SpatialTile,
 )
 
 __all__ = [
+    "AoiPresetSpec",
     "BoundingBox",
     "BronzeBatchManifest",
     "DateWindow",
     "DiurnalWindow",
     "FireMaskCode",
+    "GeoSpan",
+    "GlobalWorkUnit",
+    "GoldBuildResult",
     "GranuleRef",
     "IngestionAudit",
     "ObservationStatus",
-    "PartitionScope",
     "PartitionWatermark",
     "ProcessingTier",
     "QuarantineReport",
     "ReconciliationPlan",
-    "RegionSpec",
     "SensorEpoch",
     "SensorFamily",
     "SensorSpec",
+    "ShardScope",
     "SourceAPI",
+    "SpatialShardSpec",
     "SpatialTile",
     "WorkUnitStatus",
 ]

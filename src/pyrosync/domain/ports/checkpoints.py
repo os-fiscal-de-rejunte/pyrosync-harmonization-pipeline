@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from datetime import date
 
 from pyrosync.domain.models.entities import PartitionWatermark
 from pyrosync.domain.models.enums import SensorFamily, SourceAPI, WorkUnitStatus
-from pyrosync.domain.models.value_objects import PartitionScope
+from pyrosync.domain.models.value_objects import ShardScope
 
 
 class CheckpointStorePort(ABC):
@@ -21,7 +22,7 @@ class CheckpointStorePort(ABC):
         self,
         unit_key: str,
         source_api: SourceAPI,
-        region_id: str,
+        shard_id: str,
         partition_key: str,
         status: WorkUnitStatus,
         *,
@@ -34,9 +35,9 @@ class CheckpointStorePort(ABC):
 
     @abstractmethod
     def get_watermark(
-        self, sensor_family: SensorFamily, region_id: str
+        self, sensor_family: SensorFamily, shard_id: str
     ) -> PartitionWatermark | None:
-        """Returns the persisted SP/NRT watermark for (sensor_family, region_id)."""
+        """Returns the persisted SP/NRT watermark for (sensor_family, shard_id)."""
 
     @abstractmethod
     def upsert_watermark(self, watermark: PartitionWatermark) -> None:
@@ -47,7 +48,7 @@ class CheckpointStorePort(ABC):
         self,
         layer: str,
         dataset_name: str,
-        scope: PartitionScope,
+        scope: ShardScope,
         manifest_hash: str,
         row_count: int,
         is_sp_finalized: bool,
@@ -55,7 +56,7 @@ class CheckpointStorePort(ABC):
         """Records committed partition metadata and SP finalization status."""
 
     @abstractmethod
-    def is_partition_finalized(self, layer: str, dataset_name: str, scope: PartitionScope) -> bool:
+    def is_partition_finalized(self, layer: str, dataset_name: str, scope: ShardScope) -> bool:
         """Returns True when the target partition is already committed as finalized SP."""
 
     @abstractmethod
@@ -67,9 +68,61 @@ class CheckpointStorePort(ABC):
         self,
         task_name: str,
         task_id: str,
-        region_id: str,
+        shard_id: str,
         product_bundle: str,
         date_window: str,
         status: str,
     ) -> None:
         """Persists AppEEARS task_id immediately upon submission before polling."""
+
+
+class TileCacheLedgerPort(ABC):
+    """Segregated port for atomic tile granule deduplication and continental AppEEARS cursors."""
+
+    @abstractmethod
+    def has_tile_granule(self, tile_id: str, product: str, obs_date: date) -> bool:
+        """Returns True when tile_granules records a completed granule for (tile, product, date)."""
+
+    @abstractmethod
+    def claim_tile_granule(
+        self,
+        tile_id: str,
+        product: str,
+        obs_date: date,
+        source_uri: str,
+        status: WorkUnitStatus,
+    ) -> bool:
+        """Atomically claims a tile granule; returns False if already claimed or completed."""
+
+    @abstractmethod
+    def mark_tile_granule_status(
+        self,
+        tile_id: str,
+        product: str,
+        obs_date: date,
+        status: WorkUnitStatus,
+        *,
+        sha256: str | None = None,
+        row_count: int = 0,
+    ) -> None:
+        """Updates tile_granules status, digest, and row count."""
+
+    @abstractmethod
+    def get_continental_appeears_task(
+        self,
+        continent_code: str,
+        year: int,
+        product: str,
+    ) -> tuple[str, str] | None:
+        """Returns (task_id, status) for a continental AppEEARS batch job, if recorded."""
+
+    @abstractmethod
+    def save_continental_appeears_task(
+        self,
+        continent_code: str,
+        year: int,
+        product: str,
+        task_id: str,
+        status: str,
+    ) -> None:
+        """Persists continental AppEEARS job submission cursor atomically."""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import calendar
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
@@ -26,6 +27,12 @@ from pyrosync.domain.contracts.gold_contracts import (
     SENTINEL_STR_KEY,
 )
 from pyrosync.domain.models.enums import ObservationStatus, SensorFamily
+from pyrosync.domain.models.value_objects import GoldBuildResult
+from pyrosync.domain.policies.global_sharding import (
+    is_valid_h3_shard,
+    shard_halo_ids,
+    shard_owner_expr,
+)
 from pyrosync.domain.policies.observation_mask import (
     DEFAULT_CLEAR_LAND_THRESHOLD,
     DEFAULT_MIN_IPW_CLEAR_FRACTION,
@@ -55,8 +62,9 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         frp_calibration_strategy: FrpCalibrationStrategy,
         clustering_strategy: FireEventClusteringStrategyPort,
         *,
-        h3_resolution: int = 7,
+        h3_resolution: int = 6,
         sub_h3_resolution: int = 8,
+        shard_res: int = 1,
         halo_hours: int = 24,
         clear_land_threshold: float = DEFAULT_CLEAR_LAND_THRESHOLD,
         min_ipw_clear_fraction: float = DEFAULT_MIN_IPW_CLEAR_FRACTION,
@@ -69,13 +77,14 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         self._clustering = clustering_strategy
         self._h3_res = h3_resolution
         self._sub_h3_res = sub_h3_resolution
+        self._shard_res = shard_res
         self._halo_hours = halo_hours
         self._clear_land_threshold = clear_land_threshold
         self._min_ipw_clear_fraction = min_ipw_clear_fraction
 
     def _capture_prior_event_years(
         self,
-        region_id: str,
+        shard_id: str,
         part_filter: pl.Expr,
     ) -> set[int]:
         prior_keys_df = (
@@ -94,7 +103,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
             self._gold.scan(
                 "dim_fire_event",
                 columns=["fire_event_key", "year"],
-                filters=pl.col("region_id") == region_id,
+                filters=pl.col("shard_id") == shard_id,
                 expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
             )
             .join(prior_keys_df.lazy(), on="fire_event_key", how="semi")
@@ -106,18 +115,21 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
 
     def build_partition(
         self,
-        region_id: str,
+        shard_id: str,
         year: int,
         month: int,
         sp_cutoffs: dict[str, date],
         effective_cutoff_date: date,
         run_id: str,
-    ) -> tuple[int, int]:
+        *,
+        propagate_neighbors: bool = True,
+        neighbor_sp_cutoffs: Mapping[str, Mapping[str, date]] | None = None,
+    ) -> GoldBuildResult:
         """Builds Gold fact partitions and reconciles dim_fire_event across affected years."""
+        halo_shards = shard_halo_ids(shard_id, k=1)
+        neighbor_shards = tuple(s for s in halo_shards if s != shard_id)
         part_filter = (
-            (pl.col("region_id") == region_id)
-            & (pl.col("year") == year)
-            & (pl.col("month") == month)
+            (pl.col("shard_id") == shard_id) & (pl.col("year") == year) & (pl.col("month") == month)
         )
         _, last_dom = calendar.monthrange(year, month)
         month_start = date(year, month, 1)
@@ -131,36 +143,59 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         )
 
         # Capture prior fire_event_keys & origin years BEFORE overwriting fact_fire_detections
-        prior_event_years = self._capture_prior_event_years(region_id, part_filter)
+        prior_event_years = self._capture_prior_event_years(shard_id, part_filter)
 
-        # 1. Scan halo-expanded Silver detections, reconcile SP/NRT, calibrate FRP, enrich grid
+        # 1. Scan 1-shard halo Silver detections, reconcile SP/NRT, calibrate FRP, enrich grid
         halo_raw_lf = self._silver.scan(
             "silver_firms_detections",
             filters=(
-                (pl.col("region_id") == region_id)
+                pl.col("shard_id").is_in(halo_shards)
                 & (pl.col("acq_date") >= halo_start_dt.date())
                 & (pl.col("acq_date") <= month_end)
             ),
             expected_arrow_schema=SILVER_FIRMS_ARROW_SCHEMA,
         )
-        reconciled_halo = self._temporal.reconcile_sp_and_nrt(halo_raw_lf, sp_cutoffs)
+        if neighbor_sp_cutoffs:
+            override_shards = [nb for nb in neighbor_shards if nb in neighbor_sp_cutoffs]
+            if override_shards:
+                base_shards = [
+                    s for s in halo_shards if s == shard_id or s not in neighbor_sp_cutoffs
+                ]
+                parts = [
+                    self._temporal.reconcile_sp_and_nrt(
+                        halo_raw_lf.filter(pl.col("shard_id").is_in(base_shards)),
+                        sp_cutoffs,
+                    )
+                ]
+                for nb in override_shards:
+                    parts.append(
+                        self._temporal.reconcile_sp_and_nrt(
+                            halo_raw_lf.filter(pl.col("shard_id") == nb),
+                            dict(neighbor_sp_cutoffs[nb]),
+                        )
+                    )
+                reconciled_halo = pl.concat(parts, how="vertical")
+            else:
+                reconciled_halo = self._temporal.reconcile_sp_and_nrt(halo_raw_lf, sp_cutoffs)
+        else:
+            reconciled_halo = self._temporal.reconcile_sp_and_nrt(halo_raw_lf, sp_cutoffs)
         calibrated_halo = self._frp.calibrate_frp(reconciled_halo)
         grid_halo = self._spatial.enrich_grid(
             calibrated_halo, h3_resolution=self._h3_res, sub_h3_resolution=self._sub_h3_res
         ).filter(pl.col("acq_datetime_utc").is_between(halo_start_dt, month_end_dt))
 
-        target_month_lf = grid_halo.filter(
+        halo_target_lf = grid_halo.filter(
             (pl.col("year") == year)
             & (pl.col("month") == month)
             & (pl.col("acq_date") <= month_end)
         )
 
+        # Strictly acq_date < month_start across the 1-shard halo (no same-month stale leakage)
         prior_committed_events_lf = self._gold.scan(
             "fact_fire_detections",
             columns=["detection_sk", "fire_event_key"],
             filters=(
-                (pl.col("region_id") == region_id)
-                & ~((pl.col("year") == year) & (pl.col("month") == month))
+                pl.col("shard_id").is_in(halo_shards)
                 & (pl.col("acq_datetime_utc") >= halo_start_dt)
                 & (pl.col("acq_datetime_utc") < month_start_dt)
                 & (pl.col("fire_event_key") != SENTINEL_STR_KEY)
@@ -168,19 +203,52 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
             expected_arrow_schema=GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA,
         )
 
-        clustered_lf, touched_keys_lf = self._clustering.cluster_events(
-            target_month_lf,
+        clustered_halo_lf, touched_keys_lf = self._clustering.cluster_events(
+            halo_target_lf,
             grid_halo,
-            region_id,
+            shard_id,
             year,
             month,
             prior_committed_events_lf,
         )
+        clustered_lf = clustered_halo_lf.filter(pl.col("shard_id") == shard_id)
+
+        dirty_neighbors_set: set[str] = set()
+        if propagate_neighbors and neighbor_shards:
+            existing_nb_facts = self._gold.scan(
+                "fact_fire_detections",
+                columns=["detection_sk", "shard_id", "fire_event_key"],
+                filters=(
+                    pl.col("shard_id").is_in(neighbor_shards)
+                    & (pl.col("year") == year)
+                    & (pl.col("month") == month)
+                ),
+                expected_arrow_schema=GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA,
+            )
+            mismatched_nb_df = (
+                existing_nb_facts.join(
+                    clustered_halo_lf.filter(pl.col("shard_id") != shard_id).select(
+                        [
+                            pl.col("detection_nk").cast(pl.UInt64).alias("detection_sk"),
+                            pl.col("shard_id"),
+                            pl.col("fire_event_key").alias("_new_key"),
+                        ]
+                    ),
+                    on=["detection_sk", "shard_id"],
+                    how="inner",
+                )
+                .filter(pl.col("fire_event_key") != pl.col("_new_key"))
+                .select("shard_id")
+                .unique()
+                .collect(engine="streaming")
+            )
+            dirty_neighbors_set.update(mismatched_nb_df["shard_id"].to_list())
+
         touched_years_df = (
             self._gold.scan(
                 "dim_fire_event",
                 columns=["fire_event_key", "year"],
-                filters=pl.col("region_id") == region_id,
+                filters=pl.col("shard_id") == shard_id,
                 expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
             )
             .join(
@@ -207,13 +275,20 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         )
         veg_lf = self._gold.scan(
             "dim_vegetation_land",
-            filters=(pl.col("region_id") == region_id) & (pl.col("year") == year),
+            filters=(pl.col("shard_id") == shard_id) & (pl.col("year") == year),
             expected_arrow_schema=GOLD_DIM_VEGETATION_LAND_ARROW_SCHEMA,
         )
-        h3_dim_lf = self._gold.scan(
+        h3_dim_halo_lf = self._gold.scan(
             "dim_h3_cell",
-            filters=pl.col("region_id") == region_id,
+            filters=pl.col("shard_id").is_in(halo_shards),
             expected_arrow_schema=GOLD_DIM_H3_CELL_ARROW_SCHEMA,
+        )
+        h3_dim_lf = h3_dim_halo_lf.filter(pl.col("shard_id") == shard_id)
+        h3_dim_lookup_lf = (
+            h3_dim_halo_lf.with_columns((pl.col("shard_id") == shard_id).alias("_is_self"))
+            .sort("_is_self", descending=True)
+            .unique(subset=["h3_cell_sk"], keep="first")
+            .drop("_is_self")
         )
         sensor_dim_lf = self._gold.scan(
             "dim_sensor",
@@ -226,7 +301,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
 
         # 3. Aggregate daily observation mask metrics
         daily_mask_lf = (
-            masks_lf.group_by(["region_id", "year", "month", "h3_cell_sk", "obs_date"])
+            masks_lf.group_by(["shard_id", "year", "month", "h3_cell_sk", "obs_date"])
             .agg(
                 [
                     pl.col("clear_land_px").sum(),
@@ -279,7 +354,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         fact_det_schema = arrow_schema_to_polars(GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA)
         enriched_detections = (
             clustered_lf.join(
-                h3_dim_lf.select(
+                h3_dim_lookup_lf.select(
                     [
                         "h3_cell_sk",
                         "merra2_cell_key",
@@ -384,7 +459,7 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         ).select(["date_key", "date_utc", "year", "month"])
 
         grid_scaffold_lf = h3_dim_lf.select(
-            ["h3_cell_sk", "region_id", "merra2_cell_key", "static_water_mask"]
+            ["h3_cell_sk", "shard_id", "merra2_cell_key", "static_water_mask"]
         ).join(month_dates_lf, how="cross")
 
         det_daily_agg = enriched_detections.group_by(["h3_cell_sk", "date_key"]).agg(
@@ -420,8 +495,8 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
             )
             .join(
                 daily_mask_lf,
-                left_on=["region_id", "year", "month", "h3_cell_sk", "date_utc"],
-                right_on=["region_id", "year", "month", "h3_cell_sk", "obs_date"],
+                left_on=["shard_id", "year", "month", "h3_cell_sk", "date_utc"],
+                right_on=["shard_id", "year", "month", "h3_cell_sk", "obs_date"],
                 how="left",
             )
             .join(
@@ -506,11 +581,11 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         )
 
         # 6. Atomic fact commits (retiring stale NRT targets even on 0-detection SP backfills)
-        target_scope: list[tuple[str | int, ...]] = [(region_id, year, month)]
+        target_scope: list[tuple[str | int, ...]] = [(shard_id, year, month)]
         det_rows = self._gold.write_partitioned_atomic(
             enriched_detections,
             dataset_name="fact_fire_detections",
-            partition_cols=["region_id", "year", "month"],
+            partition_cols=["shard_id", "year", "month"],
             expected_arrow_schema=GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA,
             run_id=run_id,
             replace_partitions=True,
@@ -519,39 +594,110 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         grid_rows = self._gold.write_partitioned_atomic(
             grid_daily_state_lf,
             dataset_name="fact_grid_daily_fire_state",
-            partition_cols=["region_id", "year", "month"],
+            partition_cols=["shard_id", "year", "month"],
             expected_arrow_schema=GOLD_FACT_GRID_DAILY_ARROW_SCHEMA,
             run_id=run_id,
             replace_partitions=True,
             target_partitions=target_scope,
         )
 
-        # 7. Recompute dim_fire_event over surviving facts and retire/update affected years
-        self._reconcile_dim_fire_event(
-            region_id=region_id,
+        # 7. Recompute dim_fire_event over surviving halo facts and detect dirty neighbors
+        migrated_out_keys, affected_years = self._reconcile_dim_fire_event(
+            shard_id=shard_id,
             year=year,
             prior_event_years=prior_event_years,
             touched_event_years=touched_event_years,
             sensor_dim_lf=sensor_dim_lf,
             run_id=run_id,
         )
-        return det_rows, grid_rows
+        if propagate_neighbors and neighbor_shards and migrated_out_keys:
+            stale_nb_df = (
+                self._gold.scan(
+                    "fact_fire_detections",
+                    columns=["shard_id"],
+                    filters=(
+                        pl.col("shard_id").is_in(neighbor_shards)
+                        & pl.col("fire_event_key").is_in(list(migrated_out_keys))
+                    ),
+                    expected_arrow_schema=GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA,
+                )
+                .unique()
+                .collect(engine="streaming")
+            )
+            dirty_neighbors_set.update(stale_nb_df["shard_id"].to_list())
+
+        owner_shards: tuple[str, ...] = ()
+        if is_valid_h3_shard(shard_id):
+            owner_df = (
+                clustered_lf.filter(pl.col("fire_event_key") != SENTINEL_STR_KEY)
+                .select(pl.col("fire_event_key").str.split("_").list.first().alias("_owner"))
+                .filter(pl.col("_owner") != shard_id)
+                .unique()
+                .collect(engine="streaming")
+            )
+            owner_shards = tuple(sorted(owner_df["_owner"].to_list()))
+
+        return GoldBuildResult(
+            det_rows=det_rows,
+            grid_rows=grid_rows,
+            dirty_neighbor_shards=tuple(sorted(dirty_neighbors_set)) if propagate_neighbors else (),
+            migrated_out_keys=migrated_out_keys,
+            touched_owner_shards=owner_shards,
+            affected_years=affected_years,
+        )
+
+    def reconcile_event_owners(
+        self,
+        owner_shards: Sequence[str],
+        years: Sequence[int],
+        run_id: str,
+    ) -> None:
+        """Refreshes dim_fire_event partitions for external neighbor owner shards."""
+        if not owner_shards:
+            return
+        sensor_dim_lf = self._gold.scan(
+            "dim_sensor", expected_arrow_schema=GOLD_DIM_SENSOR_ARROW_SCHEMA
+        )
+        fallback_year = max(years) if years else date.today().year
+        for owner_id in sorted(set(owner_shards)):
+            existing_yrs_df = (
+                self._gold.scan(
+                    "dim_fire_event",
+                    columns=["year"],
+                    filters=pl.col("shard_id") == owner_id,
+                    expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
+                )
+                .unique()
+                .collect(engine="streaming")
+            )
+            existing_yrs = {int(y) for y in existing_yrs_df["year"].to_list()}
+            anchor_year = max(existing_yrs) if existing_yrs else fallback_year
+            self._reconcile_dim_fire_event(
+                shard_id=owner_id,
+                year=anchor_year,
+                prior_event_years=existing_yrs,
+                touched_event_years=set(years),
+                sensor_dim_lf=sensor_dim_lf,
+                run_id=run_id,
+            )
 
     def _reconcile_dim_fire_event(
         self,
         *,
-        region_id: str,
+        shard_id: str,
         year: int,
         prior_event_years: set[int],
         touched_event_years: set[int],
         sensor_dim_lf: pl.LazyFrame,
         run_id: str,
-    ) -> None:
+    ) -> tuple[tuple[str, ...], tuple[int, ...]]:
+        halo_shards = shard_halo_ids(shard_id, k=1)
         surviving_clustered = self._gold.scan(
             "fact_fire_detections",
             columns=[
                 "detection_sk",
-                "region_id",
+                "shard_id",
+                "h3_cell_sk",
                 "fire_event_key",
                 "sensor_key",
                 "acq_datetime_utc",
@@ -559,9 +705,19 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
                 "frp_harmonized_mw",
             ],
             filters=(
-                (pl.col("region_id") == region_id) & (pl.col("fire_event_key") != SENTINEL_STR_KEY)
+                pl.col("shard_id").is_in(halo_shards)
+                & (pl.col("fire_event_key") != SENTINEL_STR_KEY)
             ),
             expected_arrow_schema=GOLD_FACT_FIRE_DETECTIONS_ARROW_SCHEMA,
+        )
+        owner_expr = (
+            shard_owner_expr(
+                "_origin_h3_sk",
+                shard_res=self._shard_res,
+                fallback_col="_origin_row_shard",
+            )
+            if is_valid_h3_shard(shard_id)
+            else pl.col("_origin_row_shard")
         )
         event_schema = arrow_schema_to_polars(GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA)
         recomputed_lf = (
@@ -570,9 +726,17 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
                 on="sensor_key",
                 how="left",
             )
-            .group_by(["region_id", "fire_event_key"])
+            .group_by(["fire_event_key"])
             .agg(
                 [
+                    pl.col("h3_cell_sk")
+                    .sort_by(["acq_datetime_utc", "detection_sk"])
+                    .first()
+                    .alias("_origin_h3_sk"),
+                    pl.col("shard_id")
+                    .sort_by(["acq_datetime_utc", "detection_sk"])
+                    .first()
+                    .alias("_origin_row_shard"),
                     pl.col("acq_datetime_utc").min().alias("start_datetime_utc"),
                     pl.col("acq_datetime_utc").max().alias("end_datetime_utc"),
                     pl.col("h3_index_res7")
@@ -597,7 +761,10 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
                     .alias("observed_by_viirs"),
                 ]
             )
+            .with_columns(owner_expr.alias("_owner_shard"))
+            .filter(pl.col("_owner_shard") == shard_id)
             .with_columns(
+                pl.lit(shard_id, dtype=pl.Utf8).alias("shard_id"),
                 pl.col("start_datetime_utc").dt.year().cast(pl.Int16).alias("year"),
                 pl.col("start_datetime_utc").dt.month().cast(pl.Int8).alias("month"),
                 (
@@ -616,12 +783,32 @@ class GoldHarmonizationUseCase(GoldMartBuilderPort):
         new_event_years = {int(y) for y in new_years_df["year"].to_list()}
         affected_years = sorted(prior_event_years | touched_event_years | new_event_years | {year})
 
+        existing_keys_df = (
+            self._gold.scan(
+                "dim_fire_event",
+                columns=["fire_event_key"],
+                filters=(pl.col("shard_id") == shard_id) & pl.col("year").is_in(affected_years),
+                expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
+            )
+            .unique()
+            .collect(engine="streaming")
+        )
+        existing_owner_keys = set(existing_keys_df["fire_event_key"].to_list())
+
+        target_events_lf = recomputed_lf.filter(pl.col("year").is_in(affected_years))
+        surviving_keys_df = (
+            target_events_lf.select("fire_event_key").unique().collect(engine="streaming")
+        )
+        surviving_owner_keys = set(surviving_keys_df["fire_event_key"].to_list())
+
         self._gold.write_partitioned_atomic(
-            recomputed_lf.filter(pl.col("year").is_in(affected_years)),
+            target_events_lf,
             dataset_name="dim_fire_event",
-            partition_cols=["region_id", "year"],
+            partition_cols=["shard_id", "year"],
             expected_arrow_schema=GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
             run_id=run_id,
             replace_partitions=True,
-            target_partitions=[(region_id, y) for y in affected_years],
+            target_partitions=[(shard_id, y) for y in affected_years],
         )
+        migrated_out = tuple(sorted(existing_owner_keys - surviving_owner_keys))
+        return migrated_out, tuple(affected_years)

@@ -1,4 +1,4 @@
-"""Domain entities for AOI regions, satellite sensors, granules, and watermarks."""
+"""Domain entities for planetary spatial shards, satellite sensors, granules, and watermarks."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
-from pyrosync.domain.models.enums import SensorFamily
-from pyrosync.domain.models.value_objects import BoundingBox
+from pyrosync.domain.models.enums import ProcessingTier, SensorFamily, SourceAPI
+from pyrosync.domain.models.value_objects import BoundingBox, DateWindow, GeoSpan
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,17 +40,19 @@ class SensorSpec:
     cmr_gridded_short_name: str | None = None
     cmr_swath_short_name: str | None = None
     cmr_geo_short_name: str | None = None
+    cmr_version: str | None = None
+    composite_days: int = 1
+    mpc_stac_collection: str | None = None
+    ornl_fallback_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
-class RegionSpec:
-    """Configured Area of Interest (AOI) for harmonization."""
+class AoiPresetSpec:
+    """Virtual named AOI query preset mapped dynamically to covering shards."""
 
-    region_id: str
+    preset_id: str
     display_name: str
     bbox: BoundingBox
-    h3_resolution: int
-    sub_h3_resolution: int
     timezone_iana: str
     fire_season_months: tuple[int, ...]
     geojson_polygon: dict[str, Any] | None = None
@@ -71,11 +73,50 @@ class GranuleRef:
 
 @dataclass(frozen=True, slots=True)
 class PartitionWatermark:
-    """Tracks SP finalization and NRT high-watermarks per (sensor_family, region_id)."""
+    """Tracks SP finalization and NRT high-watermarks per (sensor_family, shard_id)."""
 
     sensor_family: SensorFamily
-    region_id: str
+    shard_id: str
     sp_finalized_watermark: date | None
     nrt_watermark: date | None
     last_availability_max_sp: date | None
     updated_at_utc: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class SpatialShardSpec:
+    """Planetary H3 execution shard metadata and neighbor topology."""
+
+    shard_id: str
+    shard_resolution: int
+    center_lat: float
+    center_lon: float
+    span: GeoSpan
+    neighbor_shard_ids: tuple[str, ...]
+    intersecting_tile_ids: tuple[str, ...]
+    is_land_bearing: bool
+    is_polar_ice: bool
+
+    def __post_init__(self) -> None:
+        if not self.shard_id:
+            raise ValueError("shard_id must be non-empty")
+        if not 0 <= self.shard_resolution <= 15:
+            raise ValueError(f"Invalid H3 shard_resolution: {self.shard_resolution}")
+
+    @property
+    def primary_bbox(self) -> BoundingBox:
+        """Returns the primary bounding box, handling antimeridian splits cleanly."""
+        return self.span.split_antimeridian()[0]
+
+
+@dataclass(frozen=True, slots=True)
+class GlobalWorkUnit:
+    """Decoupled global ingestion or processing work unit mapped to target shards."""
+
+    unit_id: str
+    source_api: SourceAPI
+    product: str
+    tier: ProcessingTier
+    window: DateWindow
+    tile_id: str | None
+    target_shards: tuple[str, ...]

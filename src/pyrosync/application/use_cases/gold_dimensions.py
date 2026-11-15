@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 
 import h3
+import numpy as np
 import polars as pl
+import polars_h3 as plh3
 
 from pyrosync.domain.contracts.arrow_schemas import (
     GOLD_DIM_DATE_ARROW_SCHEMA,
@@ -27,15 +28,16 @@ from pyrosync.domain.contracts.gold_contracts import (
     SENTINEL_END_DATE,
     SENTINEL_H3_SK,
     SENTINEL_INT_KEY,
-    SENTINEL_REGION_ID,
+    SENTINEL_SHARD_ID,
     SENTINEL_STR_KEY,
 )
-from pyrosync.domain.models.entities import RegionSpec, SensorSpec
-from pyrosync.domain.policies.spatial_poly import _region_to_h3_poly
+from pyrosync.domain.models.entities import SensorSpec, SpatialShardSpec
+from pyrosync.domain.policies.spatial_poly import geojson_or_bbox_to_h3_poly
 from pyrosync.domain.ports.repositories import PartitionedParquetRepositoryPort
 
 _MERRA2_LAT_STEP = 0.5
 _MERRA2_LON_STEP = 0.625
+_H3_SEED_BATCH_SIZE = 32
 
 _IGBP_LABELS: dict[int, str] = {
     0: "Water Bodies",
@@ -86,8 +88,33 @@ def _snap_merra2_grid_exprs(lat_col: str, lon_col: str) -> tuple[pl.Expr, pl.Exp
     snap_lat = snap_lat.round(4)
     snap_lon = snap_lon.round(4)
     clean_lat = pl.when(snap_lat == 0.0).then(0.0).otherwise(snap_lat).cast(pl.Float64)
-    clean_lon = pl.when(snap_lon == 0.0).then(0.0).otherwise(snap_lon).cast(pl.Float64)
+    clean_lon = (
+        pl.when(snap_lon >= 180.0)
+        .then(-180.0)
+        .when(snap_lon == 0.0)
+        .then(0.0)
+        .otherwise(snap_lon)
+        .cast(pl.Float64)
+    )
     return clean_lat, clean_lon
+
+
+def _resolve_shard_child_cells(shard: SpatialShardSpec, grid_res: int) -> list[str]:
+    if h3.is_valid_cell(shard.shard_id):
+        cell_res = int(h3.get_resolution(shard.shard_id))
+        if cell_res < grid_res:
+            return sorted(str(c) for c in h3.cell_to_children(shard.shard_id, grid_res))
+        if cell_res == grid_res:
+            return [shard.shard_id]
+        return [str(h3.cell_to_parent(shard.shard_id, grid_res))]
+    bbox = shard.primary_bbox
+    cells = sorted(
+        str(c) for c in h3.polygon_to_cells(geojson_or_bbox_to_h3_poly(bbox), res=grid_res)
+    )
+    if cells:
+        return cells
+    c_lat, c_lon = bbox.center
+    return [str(h3.latlng_to_cell(c_lat, c_lon, grid_res))]
 
 
 class GoldDimensionBuilderUseCase:
@@ -97,13 +124,16 @@ class GoldDimensionBuilderUseCase:
         self,
         silver_repo: PartitionedParquetRepositoryPort,
         gold_repo: PartitionedParquetRepositoryPort,
+        *,
+        grid_resolution: int = 6,
     ) -> None:
         self._silver = silver_repo
         self._gold = gold_repo
+        self._grid_res = grid_resolution
 
     def seed_conformed_dimensions(
         self,
-        regions: Sequence[RegionSpec],
+        shards: Sequence[SpatialShardSpec],
         sensors: Sequence[SensorSpec],
         start_year: int,
         end_year: int,
@@ -113,7 +143,7 @@ class GoldDimensionBuilderUseCase:
         self._seed_dim_date(start_year, end_year, run_id)
         self._seed_dim_observation_mask(run_id)
         self._seed_dim_sensor(sensors, run_id)
-        self._seed_dim_merra2_and_h3(regions, run_id)
+        self._seed_dim_merra2_and_h3(shards, run_id)
         self._seed_partitioned_sentinels(run_id)
 
     def _seed_dim_date(self, start_year: int, end_year: int, run_id: str) -> None:
@@ -242,64 +272,46 @@ class GoldDimensionBuilderUseCase:
             run_id,
         )
 
-    def _seed_dim_merra2_and_h3(self, regions: Sequence[RegionSpec], run_id: str) -> None:
-        h3_schema = arrow_schema_to_polars(GOLD_DIM_H3_CELL_ARROW_SCHEMA)
+    def _build_h3_cells_lf(
+        self,
+        shards: Sequence[SpatialShardSpec],
+        h3_schema: pl.Schema,
+    ) -> pl.LazyFrame:
+        shard_ids_col: list[str] = []
+        h3_cells_col: list[str] = []
+        for shard in shards:
+            cells = _resolve_shard_child_cells(shard, self._grid_res)
+            shard_ids_col.extend([shard.shard_id] * len(cells))
+            h3_cells_col.extend(cells)
 
-        h3_rows: list[dict[str, object]] = []
-        raw_merra_coords: list[tuple[float, float]] = []
-
-        for region in regions:
-            poly = _region_to_h3_poly(region)
-            cells = list(h3.polygon_to_cells(poly, res=region.h3_resolution))
-            if not cells:
-                c_lat, c_lon = region.bbox.center
-                cells = [h3.latlng_to_cell(c_lat, c_lon, region.h3_resolution)]
-
-            for cell_str in sorted(cells):
-                lat, lon = h3.cell_to_latlng(cell_str)
-                raw_merra_coords.append((lat, lon))
-                h3_rows.append(
-                    {
-                        "h3_cell_sk": int(h3.str_to_int(cell_str)),
-                        "region_id": region.region_id,
-                        "h3_index_res7": cell_str,
-                        "h3_index_res5_parent": h3.cell_to_parent(cell_str, 5),
-                        "h3_index_res6_parent": h3.cell_to_parent(cell_str, 6),
-                        "centroid_lat": float(lat),
-                        "centroid_lon": float(lon),
-                        "cell_area_km2": float(h3.cell_area(cell_str, unit="km^2")),
-                        "static_water_mask": False,
-                    }
-                )
-
-            # Include full MERRA-2 lattice covering region bbox (+1 step border) for FK completeness
-            b = region.bbox
-            lat_idx_min = math.floor(b.south / _MERRA2_LAT_STEP) - 1
-            lat_idx_max = math.ceil(b.north / _MERRA2_LAT_STEP) + 1
-            lon_idx_min = math.floor(b.west / _MERRA2_LON_STEP) - 1
-            lon_idx_max = math.ceil(b.east / _MERRA2_LON_STEP) + 1
-            for i in range(lat_idx_min, lat_idx_max + 1):
-                g_lat = max(-90.0, min(90.0, i * _MERRA2_LAT_STEP))
-                for j in range(lon_idx_min, lon_idx_max + 1):
-                    g_lon = max(-180.0, min(180.0, j * _MERRA2_LON_STEP))
-                    raw_merra_coords.append((g_lat, g_lon))
-
-        h3_base_schema = {
-            "h3_cell_sk": pl.UInt64,
-            "region_id": pl.Utf8,
-            "h3_index_res7": pl.Utf8,
-            "h3_index_res5_parent": pl.Utf8,
-            "h3_index_res6_parent": pl.Utf8,
-            "centroid_lat": pl.Float64,
-            "centroid_lon": pl.Float64,
-            "cell_area_km2": pl.Float64,
-            "static_water_mask": pl.Boolean,
-        }
         snap_lat_h3, snap_lon_h3 = _snap_merra2_grid_exprs("centroid_lat", "centroid_lon")
-        h3_valid_lf = (
-            pl.DataFrame(h3_rows, schema=h3_base_schema)
+        return (
+            pl.DataFrame(
+                {"shard_id": shard_ids_col, "h3_index": h3_cells_col},
+                schema={"shard_id": pl.Utf8, "h3_index": pl.Utf8},
+            )
             .lazy()
             .with_columns(
+                plh3.str_to_int("h3_index").cast(pl.UInt64).alias("h3_cell_sk"),
+                pl.lit(self._grid_res, dtype=pl.Int8).alias("grid_resolution"),
+                (
+                    plh3.cell_to_parent("h3_index", 5)
+                    if self._grid_res >= 5
+                    else pl.lit("0", dtype=pl.Utf8)
+                ).alias("h3_index_res5_parent"),
+                (
+                    plh3.cell_to_parent("h3_index", 6)
+                    if self._grid_res >= 6
+                    else pl.lit("0", dtype=pl.Utf8)
+                ).alias("h3_index_res6_parent"),
+                plh3.cell_to_lat("h3_index").cast(pl.Float64).alias("centroid_lat"),
+                plh3.cell_to_lng("h3_index").cast(pl.Float64).alias("centroid_lon"),
+                plh3.cell_area("h3_index", unit="km^2").cast(pl.Float64).alias("cell_area_km2"),
+                pl.lit("UNKNOWN", dtype=pl.Utf8).alias("biome_group"),
+                pl.lit(False).alias("static_water_mask"),
+            )
+            .with_columns(
+                (pl.col("centroid_lat").abs() >= 70.0).alias("is_polar_ice"),
                 snap_lat_h3.alias("_grid_lat"),
                 snap_lon_h3.alias("_grid_lon"),
             )
@@ -317,19 +329,36 @@ class GoldDimensionBuilderUseCase:
             .cast(h3_schema)
         )
 
+    def _seed_dim_merra2_and_h3(self, shards: Sequence[SpatialShardSpec], run_id: str) -> None:
+        h3_schema = arrow_schema_to_polars(GOLD_DIM_H3_CELL_ARROW_SCHEMA)
+
+        # Canonical global 361 x 576 MERRA-2 lattice (0.5 deg lat x 0.625 deg lon)
+        lats = np.round(np.arange(-180, 181, dtype=np.float64) * _MERRA2_LAT_STEP, 4)
+        lons = np.round(np.arange(-288, 288, dtype=np.float64) * _MERRA2_LON_STEP, 4)
+        grid_la, grid_lo = np.meshgrid(lats, lons, indexing="ij")
+        raw_merra_lf = pl.DataFrame(
+            {
+                "_raw_lat": grid_la.ravel().astype(np.float64),
+                "_raw_lon": grid_lo.ravel().astype(np.float64),
+            }
+        ).lazy()
+
         h3_sentinel_lf = (
             pl.DataFrame(
                 [
                     {
                         "h3_cell_sk": SENTINEL_H3_SK,
-                        "region_id": SENTINEL_REGION_ID,
-                        "h3_index_res7": "0",
+                        "shard_id": SENTINEL_SHARD_ID,
+                        "h3_index": "0",
+                        "grid_resolution": self._grid_res,
                         "h3_index_res5_parent": "0",
                         "h3_index_res6_parent": "0",
                         "centroid_lat": 0.0,
                         "centroid_lon": 0.0,
                         "cell_area_km2": 0.0,
                         "merra2_cell_key": SENTINEL_INT_KEY,
+                        "biome_group": "UNKNOWN",
+                        "is_polar_ice": False,
                         "static_water_mask": False,
                     }
                 ],
@@ -339,30 +368,105 @@ class GoldDimensionBuilderUseCase:
             .cast(h3_schema)
         )
 
-        raw_merra_lf = pl.DataFrame(
-            [{"_raw_lat": float(la), "_raw_lon": float(lo)} for la, lo in raw_merra_coords],
-            schema={"_raw_lat": pl.Float64, "_raw_lon": pl.Float64},
-        ).lazy()
         self._upsert_dim_merra2_grid(raw_merra_lf, run_id, include_sentinel=True)
         self._gold.write_partitioned_atomic(
             h3_sentinel_lf,
             "dim_h3_cell",
-            ["region_id"],
+            ["shard_id"],
             GOLD_DIM_H3_CELL_ARROW_SCHEMA,
             run_id,
             replace_partitions=True,
-            target_partitions=[(SENTINEL_REGION_ID,)],
+            target_partitions=[(SENTINEL_SHARD_ID,)],
         )
-        if regions:
+        for offset in range(0, len(shards), _H3_SEED_BATCH_SIZE):
+            batch = shards[offset : offset + _H3_SEED_BATCH_SIZE]
+            h3_batch_lf = self._build_h3_cells_lf(batch, h3_schema)
             self._gold.write_partitioned_atomic(
-                h3_valid_lf,
+                h3_batch_lf,
                 "dim_h3_cell",
-                ["region_id"],
+                ["shard_id"],
                 GOLD_DIM_H3_CELL_ARROW_SCHEMA,
                 run_id,
                 replace_partitions=True,
-                target_partitions=[(r.region_id,) for r in regions],
+                target_partitions=[(s.shard_id,) for s in batch],
             )
+
+    def refresh_h3_cell_biomes(self, shard_ids: Sequence[str], run_id: str) -> int:
+        """Stage 2 enrichment: refreshes dim_h3_cell biome_group & water mask from Silver land."""
+        h3_schema = arrow_schema_to_polars(GOLD_DIM_H3_CELL_ARROW_SCHEMA)
+        updated_shards = 0
+        for shard_id in shard_ids:
+            if shard_id == SENTINEL_SHARD_ID:
+                continue
+            existing_h3_lf = self._gold.scan(
+                "dim_h3_cell",
+                filters=pl.col("shard_id") == shard_id,
+                expected_arrow_schema=GOLD_DIM_H3_CELL_ARROW_SCHEMA,
+            )
+            if existing_h3_lf.limit(1).collect(engine="streaming").is_empty():
+                continue
+
+            land_lf = self._silver.scan(
+                "silver_land_context",
+                filters=pl.col("shard_id") == shard_id,
+                expected_arrow_schema=SILVER_LAND_ARROW_SCHEMA,
+            ).filter(pl.col("lc_type1_igbp_code").is_between(0, 17))
+            if land_lf.limit(1).collect(engine="streaming").is_empty():
+                continue
+
+            modal_igbp_lf = (
+                land_lf.group_by(["h3_cell_sk", "lc_type1_igbp_code"])
+                .agg(
+                    [
+                        pl.len().alias("_cnt"),
+                        pl.col("valid_from_date").max().alias("_latest_date"),
+                        pl.col("static_water_mask").cast(pl.Int64).sum().alias("_water_cnt"),
+                    ]
+                )
+                .sort(
+                    ["h3_cell_sk", "_cnt", "_latest_date", "lc_type1_igbp_code"],
+                    descending=[False, True, True, False],
+                )
+                .unique(subset=["h3_cell_sk"], keep="first")
+                .with_columns(
+                    pl.col("lc_type1_igbp_code")
+                    .cast(pl.Int32)
+                    .replace_strict(_IGBP_FUEL_GROUPS, default="UNKNOWN")
+                    .cast(pl.Utf8)
+                    .alias("_new_biome_group"),
+                    (
+                        pl.col("lc_type1_igbp_code").is_in([0, 17])
+                        | (pl.col("_water_cnt") * 2 >= pl.col("_cnt"))
+                    ).alias("_new_static_water_mask"),
+                )
+                .select(["h3_cell_sk", "_new_biome_group", "_new_static_water_mask"])
+            )
+
+            refreshed_lf = (
+                existing_h3_lf.join(modal_igbp_lf, on="h3_cell_sk", how="left")
+                .with_columns(
+                    pl.col("_new_biome_group")
+                    .fill_null(pl.col("biome_group"))
+                    .alias("biome_group"),
+                    pl.col("_new_static_water_mask")
+                    .fill_null(pl.col("static_water_mask"))
+                    .alias("static_water_mask"),
+                )
+                .drop(["_new_biome_group", "_new_static_water_mask"])
+                .select(list(h3_schema.names()))
+                .cast(h3_schema)
+            )
+            self._gold.write_partitioned_atomic(
+                refreshed_lf,
+                "dim_h3_cell",
+                ["shard_id"],
+                GOLD_DIM_H3_CELL_ARROW_SCHEMA,
+                run_id,
+                replace_partitions=True,
+                target_partitions=[(shard_id,)],
+            )
+            updated_shards += 1
+        return updated_shards
 
     def _upsert_dim_merra2_grid(
         self,
@@ -447,7 +551,7 @@ class GoldDimensionBuilderUseCase:
             [
                 {
                     "weather_key": SENTINEL_INT_KEY,
-                    "region_id": SENTINEL_REGION_ID,
+                    "shard_id": SENTINEL_SHARD_ID,
                     "year": 0,
                     "month": 0,
                     "merra2_cell_key": SENTINEL_INT_KEY,
@@ -469,11 +573,11 @@ class GoldDimensionBuilderUseCase:
         self._gold.write_partitioned_atomic(
             weather_sentinel,
             "dim_weather",
-            ["region_id", "year", "month"],
+            ["shard_id", "year", "month"],
             GOLD_DIM_WEATHER_ARROW_SCHEMA,
             run_id,
             replace_partitions=True,
-            target_partitions=[(SENTINEL_REGION_ID, 0, 0)],
+            target_partitions=[(SENTINEL_SHARD_ID, 0, 0)],
         )
 
         veg_schema = arrow_schema_to_polars(GOLD_DIM_VEGETATION_LAND_ARROW_SCHEMA)
@@ -481,8 +585,9 @@ class GoldDimensionBuilderUseCase:
             [
                 {
                     "veg_land_key": SENTINEL_INT_KEY,
-                    "region_id": SENTINEL_REGION_ID,
+                    "shard_id": SENTINEL_SHARD_ID,
                     "year": 0,
+                    "lc_source_year": 1970,
                     "h3_cell_sk": SENTINEL_H3_SK,
                     "lc_type1_igbp_code": -1,
                     "lc_type1_label": "UNKNOWN",
@@ -504,11 +609,11 @@ class GoldDimensionBuilderUseCase:
         self._gold.write_partitioned_atomic(
             veg_sentinel,
             "dim_vegetation_land",
-            ["region_id", "year"],
+            ["shard_id", "year"],
             GOLD_DIM_VEGETATION_LAND_ARROW_SCHEMA,
             run_id,
             replace_partitions=True,
-            target_partitions=[(SENTINEL_REGION_ID, 0)],
+            target_partitions=[(SENTINEL_SHARD_ID, 0)],
         )
 
         event_schema = arrow_schema_to_polars(GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA)
@@ -516,7 +621,7 @@ class GoldDimensionBuilderUseCase:
             [
                 {
                     "fire_event_key": SENTINEL_STR_KEY,
-                    "region_id": SENTINEL_REGION_ID,
+                    "shard_id": SENTINEL_SHARD_ID,
                     "year": 0,
                     "month": 0,
                     "start_datetime_utc": datetime(1970, 1, 1, tzinfo=UTC),
@@ -535,25 +640,23 @@ class GoldDimensionBuilderUseCase:
         self._gold.write_partitioned_atomic(
             event_sentinel,
             "dim_fire_event",
-            ["region_id", "year"],
+            ["shard_id", "year"],
             GOLD_DIM_FIRE_EVENT_ARROW_SCHEMA,
             run_id,
             replace_partitions=True,
-            target_partitions=[(SENTINEL_REGION_ID, 0)],
+            target_partitions=[(SENTINEL_SHARD_ID, 0)],
         )
 
     def build_partition_dimensions(
         self,
-        region_id: str,
+        shard_id: str,
         year: int,
         month: int,
         run_id: str,
     ) -> None:
         """Builds partition-scoped dim_weather (monthly) and dim_vegetation_land (full-year)."""
         part_filter = (
-            (pl.col("region_id") == region_id)
-            & (pl.col("year") == year)
-            & (pl.col("month") == month)
+            (pl.col("shard_id") == shard_id) & (pl.col("year") == year) & (pl.col("month") == month)
         )
         weather_silver = self._silver.scan(
             "silver_meteorology_daily",
@@ -576,7 +679,7 @@ class GoldDimensionBuilderUseCase:
                 safe_positive_int64_hash(
                     pl.struct(
                         [
-                            pl.col("region_id"),
+                            pl.col("shard_id"),
                             pl.col("merra2_cell_key"),
                             pl.col("date_key"),
                         ]
@@ -589,32 +692,42 @@ class GoldDimensionBuilderUseCase:
         self._gold.write_partitioned_atomic(
             dim_weather_lf,
             "dim_weather",
-            ["region_id", "year", "month"],
+            ["shard_id", "year", "month"],
             GOLD_DIM_WEATHER_ARROW_SCHEMA,
             run_id,
             replace_partitions=True,
-            target_partitions=[(region_id, year, month)],
+            target_partitions=[(shard_id, year, month)],
         )
 
         land_silver = self._silver.scan(
             "silver_land_context",
-            filters=(pl.col("region_id") == region_id) & (pl.col("year") == year),
+            filters=(pl.col("shard_id") == shard_id) & pl.col("year").is_in([year - 1, year]),
             expected_arrow_schema=SILVER_LAND_ARROW_SCHEMA,
         )
         igbp_col = pl.col("lc_type1_igbp_code").cast(pl.Int32)
         dim_veg_lf = (
-            land_silver.with_columns(
+            land_silver.sort(["year", "ingested_at_utc"])
+            .unique(subset=["h3_cell_sk", "valid_from_date"], keep="last")
+            .sort(["h3_cell_sk", "valid_from_date"])
+            .with_columns(
+                pl.lit(year, dtype=pl.Int16).alias("year"),
+                pl.col("valid_from_date")
+                .shift(-1)
+                .over(["shard_id", "h3_cell_sk"])
+                .fill_null(pl.lit(SENTINEL_END_DATE, dtype=pl.Date))
+                .alias("valid_to_date"),
+            )
+            .with_columns(
                 safe_positive_int64_hash(
                     pl.struct(
                         [
-                            pl.col("region_id"),
+                            pl.col("shard_id"),
                             pl.col("year"),
                             pl.col("h3_cell_sk"),
                             pl.col("valid_from_date"),
                         ]
                     )
                 ).alias("veg_land_key"),
-                pl.col("valid_to_date").fill_null(SENTINEL_END_DATE).alias("valid_to_date"),
                 igbp_col.replace_strict(_IGBP_LABELS, default="Unclassified").alias(
                     "lc_type1_label"
                 ),
@@ -623,15 +736,13 @@ class GoldDimensionBuilderUseCase:
                 ),
             )
             .with_columns((pl.col("valid_to_date") == SENTINEL_END_DATE).alias("is_current"))
-            .sort("ingested_at_utc")
-            .unique(subset=["h3_cell_sk", "valid_from_date"], keep="last")
         )
         self._gold.write_partitioned_atomic(
             dim_veg_lf,
             "dim_vegetation_land",
-            ["region_id", "year"],
+            ["shard_id", "year"],
             GOLD_DIM_VEGETATION_LAND_ARROW_SCHEMA,
             run_id,
             replace_partitions=True,
-            target_partitions=[(region_id, year)],
+            target_partitions=[(shard_id, year)],
         )

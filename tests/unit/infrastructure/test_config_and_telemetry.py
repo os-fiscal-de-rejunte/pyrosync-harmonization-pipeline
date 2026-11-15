@@ -9,14 +9,15 @@ import pytest
 
 from pyrosync.domain.exceptions import ConfigurationError
 from pyrosync.domain.models.enums import SensorFamily
+from pyrosync.infrastructure.config.container import build_container
 from pyrosync.infrastructure.config.settings import PyroSyncSettings
 from pyrosync.infrastructure.config.yaml_loader import (
-    RegionConfig,
-    RegionsManifest,
+    AoiPresetConfig,
     SensorsManifest,
+    ShardsManifest,
     load_harmonization_config,
-    load_regions,
     load_sensors,
+    load_shards_manifest,
     load_yaml_model,
 )
 from pyrosync.infrastructure.telemetry.structlog_logger import (
@@ -115,16 +116,19 @@ def test_yaml_loaders_validate_repo_configs_and_reject_invalid(
     repo_root: Path, tmp_path: Path
 ) -> None:
     cfg_dir = repo_root / "configs"
-    regions = load_regions(cfg_dir)
+    shards_manifest = load_shards_manifest(cfg_dir)
+    presets = shards_manifest.presets_to_domain()
     sensors = load_sensors(cfg_dir)
     harm = load_harmonization_config(cfg_dir)
 
-    assert [r.region_id for r in regions] == [
+    assert shards_manifest.shard_resolution == 1
+    assert shards_manifest.grid_resolution == 6
+    assert list(presets) == [
         "cerrado_matopiba",
         "pantanal_basin",
         "california_sierra",
     ]
-    assert regions[0].geojson_polygon is not None
+    assert presets["cerrado_matopiba"].geojson_polygon is not None
     assert {s.sensor_code for s in sensors} == {
         "MODIS_TERRA",
         "MODIS_AQUA",
@@ -136,42 +140,39 @@ def test_yaml_loaders_validate_repo_configs_and_reject_invalid(
     assert terra.sensor_family == SensorFamily.MODIS
     assert len(terra.epochs) == 2
     assert harm.spatial_strategy == "st_dbscan"
+    assert harm.grid_resolution == 6
     assert harm.frp_calibration["VIIRS"].alpha == pytest.approx(1.12)
 
     # Missing file raises ConfigurationError
     with pytest.raises(ConfigurationError, match="Failed to load configuration"):
-        load_regions(tmp_path / "missing_cfg")
+        load_shards_manifest(tmp_path / "missing_cfg")
 
     # Malformed YAML raises ConfigurationError
     bad_yaml = tmp_path / "bad.yaml"
-    bad_yaml.write_text("regions: [unclosed", encoding="utf-8")
+    bad_yaml.write_text("aoi_presets: [unclosed", encoding="utf-8")
     with pytest.raises(ConfigurationError, match="Failed to load configuration"):
-        load_yaml_model(bad_yaml, RegionConfig)
+        load_yaml_model(bad_yaml, ShardsManifest)
 
-    # Unclosed GeoJSON ring or sub_h3 < h3 fails validation with ConfigurationError
-    bad_region = tmp_path / "bad_region.yaml"
-    bad_region.write_text(
+    # Invalid H3 resolution hierarchy fails validation with ConfigurationError
+    bad_manifest = tmp_path / "bad_shards.yaml"
+    bad_manifest.write_text(
         "\n".join(
             [
-                "region_id: test_aoi",
-                "display_name: Bad",
-                "bbox: {west: -10.0, south: -10.0, east: 10.0, north: 10.0}",
-                "h3_resolution: 8",
-                "sub_h3_resolution: 7",
-                "timezone_iana: UTC",
-                "fire_season_months: [8, 9]",
+                "shard_resolution: 1",
+                "grid_resolution: 8",
+                "detection_h3_resolution: 7",
+                "sub_h3_resolution: 8",
             ]
         ),
         encoding="utf-8",
     )
-    with pytest.raises(ConfigurationError, match="sub_h3_resolution"):
-        load_yaml_model(bad_region, RegionConfig)
+    with pytest.raises(ConfigurationError, match="Resolutions must satisfy"):
+        load_yaml_model(bad_manifest, ShardsManifest)
 
     open_ring = tmp_path / "open_ring.yaml"
     open_ring.write_text(
         "\n".join(
             [
-                "region_id: test_aoi",
                 "display_name: Open Ring",
                 "bbox: {west: -10.0, south: -10.0, east: 10.0, north: 10.0}",
                 "geojson_polygon:",
@@ -188,37 +189,36 @@ def test_yaml_loaders_validate_repo_configs_and_reject_invalid(
         encoding="utf-8",
     )
     with pytest.raises(ConfigurationError, match="closed"):
-        load_yaml_model(open_ring, RegionConfig)
+        load_yaml_model(open_ring, AoiPresetConfig)
 
     # Empty or null YAML payloads must raise ConfigurationError
     for label, content in (("empty.yaml", ""), ("null.yaml", "null\n")):
         invalid_doc = tmp_path / label
         invalid_doc.write_text(content, encoding="utf-8")
         with pytest.raises(ConfigurationError, match="Failed to load configuration"):
-            load_yaml_model(invalid_doc, RegionsManifest)
+            load_yaml_model(invalid_doc, ShardsManifest)
 
-    # Duplicate region_id and reserved "__sentinel__" must be rejected
-    dup_regions = tmp_path / "dup_regions.yaml"
-    region_block = "\n".join(
+    # Invalid preset_id format and reserved "__sentinel__" must be rejected
+    preset_block = "\n".join(
         [
-            "  - region_id: cerrado_matopiba",
             "    display_name: Cerrado",
             "    bbox: {west: -50.0, south: -18.0, east: -42.0, north: -4.0}",
             "    timezone_iana: America/Sao_Paulo",
             "    fire_season_months: [8, 9, 10]",
         ]
     )
-    dup_regions.write_text(f"regions:\n{region_block}\n{region_block}\n", encoding="utf-8")
-    with pytest.raises(ConfigurationError, match="Duplicate region_id"):
-        load_yaml_model(dup_regions, RegionsManifest)
+    bad_preset = tmp_path / "bad_preset.yaml"
+    bad_preset.write_text(f"aoi_presets:\n  bad-preset!:\n{preset_block}\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="Invalid aoi_preset key"):
+        load_yaml_model(bad_preset, ShardsManifest)
 
-    sentinel_regions = tmp_path / "sentinel_regions.yaml"
-    sentinel_regions.write_text(
-        "regions:\n" + region_block.replace("cerrado_matopiba", "__sentinel__") + "\n",
+    sentinel_shards = tmp_path / "sentinel_shards.yaml"
+    sentinel_shards.write_text(
+        f"aoi_presets:\n  __sentinel__:\n{preset_block}\n",
         encoding="utf-8",
     )
     with pytest.raises(ConfigurationError, match="__sentinel__"):
-        load_yaml_model(sentinel_regions, RegionsManifest)
+        load_yaml_model(sentinel_shards, ShardsManifest)
 
     # Duplicate sensor_code must be rejected
     sensor_block = "\n".join(
@@ -276,3 +276,124 @@ def test_structlog_telemetry_and_threadsafe_metrics(capsys: pytest.CaptureFixtur
 
     assert metrics.get_counter("api.requests", api="FIRMS") == pytest.approx(400.0)
     assert len(metrics.get_observations("api.latency_ms", api="FIRMS")) == 400
+
+
+def test_build_container_fails_fast_on_grid_resolution_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FIRMS_MAP_KEY", "dummy-firms")
+    monkeypatch.setenv("EARTHDATA_TOKEN", "dummy-earthdata")
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "settings.yaml").write_text("env: development\n", encoding="utf-8")
+    (cfg_dir / "shards.yaml").write_text(
+        "\n".join(
+            [
+                "shard_resolution: 1",
+                "grid_resolution: 5",
+                "detection_h3_resolution: 7",
+                "sub_h3_resolution: 8",
+                "aoi_presets:",
+                "  cerrado_mini:",
+                "    display_name: Cerrado Mini",
+                "    bbox:",
+                "      west: -46.25",
+                "      south: -9.40",
+                "      east: -45.10",
+                "      north: -8.65",
+                "    geojson_polygon:",
+                "      type: Polygon",
+                "      coordinates:",
+                "        - - [-46.25, -9.40]",
+                "          - [-45.10, -9.40]",
+                "          - [-45.10, -8.65]",
+                "          - [-46.25, -8.65]",
+                "          - [-46.25, -9.40]",
+                "    timezone_iana: America/Sao_Paulo",
+                "    fire_season_months: [8, 9, 10]",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (cfg_dir / "sensors.yaml").write_text(
+        "\n".join(
+            [
+                "sensors:",
+                "  - sensor_code: MODIS_TERRA",
+                "    sensor_family: MODIS",
+                "    instrument: MODIS",
+                "    satellite: Terra",
+                "    firms_sp_source: MODIS_SP",
+                "    firms_nrt_source: MODIS_NRT",
+                "    ornl_product: MOD14A1",
+                "    cmr_gridded_short_name: null",
+                "    cmr_swath_short_name: null",
+                "    cmr_geo_short_name: null",
+                "    nadir_res_m: 1000",
+                "    nadir_area_km2: 1.0",
+                "    orbital_altitude_km: 705.0",
+                "    mir_band_name: Band_21_22",
+                "    tir_band_name: Band_31",
+                "    epochs:",
+                '      - nominal_overpass_lst: "10:30"',
+                "        orbital_drift_flag: false",
+                '        valid_from_date: "2000-02-24"',
+                "        valid_to_date: null",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (cfg_dir / "harmonization.yaml").write_text(
+        "\n".join(
+            [
+                "sp_safety_lag_days: 2",
+                "nrt_safety_lag_hours: 6",
+                "merra2_reanalysis_lag_days: 3",
+                "spatial_strategy: st_dbscan",
+                "grid_resolution: 6",
+                "clear_land_threshold: 0.50",
+                "min_ipw_clear_fraction: 0.10",
+                "modis_equiv_mdl_mw: 7.5",
+                "st_dbscan:",
+                "  eps_spatial_m: 1500.0",
+                "  eps_temporal_hours: 24.0",
+                "  min_samples: 2",
+                "  halo_hours: 24",
+                "frp_calibration:",
+                "  MODIS:",
+                "    alpha: 1.0",
+                "    beta: 1.0",
+                "    gamma: 0.0",
+                "  VIIRS:",
+                "    alpha: 1.12",
+                "    beta: 0.96",
+                "    gamma: 0.0",
+                "ml_features:",
+                "  rolling_windows_days: [7, 14, 30]",
+                "  dry_streak_lookback_days: 180",
+                "  neighbor_k_rings: [1, 2]",
+                "  vi_composite_shift_days: 16",
+                "  negative_sample_rate_valid_zero: 0.02",
+                "  sp_train_only: true",
+                "  feature_spec_version: v1.0",
+                "storage_tiering:",
+                "  cold_backend: local",
+                "  hot_window_detections_days: 30",
+                "  hot_window_events_days: 90",
+                "  hot_window_grid_alerts_days: 7",
+                "  hot_window_forecasts_days: 7",
+                "  hot_forecast_min_prob: 0.15",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigurationError, match="Mismatched grid_resolution"):
+        build_container(
+            data_dir=tmp_path / "data",
+            config_dir=cfg_dir,
+            require_credentials=False,
+        )

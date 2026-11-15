@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
+from pyrosync.domain.models.value_objects import GoldBuildResult
+
 
 @dataclass(frozen=True, slots=True)
 class PartitionCommitResult:
@@ -44,6 +46,7 @@ class PipelineRunReport:
     silver: LayerExecutionSummary
     gold: LayerExecutionSummary
     errors: tuple[str, ...] = ()
+    ml_features: LayerExecutionSummary | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -52,4 +55,13 @@ class PipelineRunReport:
             and self.bronze.units_failed == 0
             and self.silver.units_failed == 0
             and self.gold.units_failed == 0
+            and (self.ml_features is None or self.ml_features.units_failed == 0)
         )
+
+
+__all__ = [
+    "GoldBuildResult",
+    "LayerExecutionSummary",
+    "PartitionCommitResult",
+    "PipelineRunReport",
+]

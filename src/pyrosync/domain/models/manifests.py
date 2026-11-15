@@ -14,7 +14,7 @@ class BronzeBatchManifest:
 
     unit_key: str
     source_api: SourceAPI
-    region_id: str
+    shard_id: str
     partition_key: str
     processing_tier: ProcessingTier
     row_count: int
@@ -26,7 +26,7 @@ class BronzeBatchManifest:
 class ReconciliationPlan:
     """Computed SP vs. NRT replacement windows per sensor family."""
 
-    region_id: str
+    shard_id: str
     sensor_family: SensorFamily
     sp_confirmed_cutoff: date
     target_months: tuple[tuple[int, int], ...]

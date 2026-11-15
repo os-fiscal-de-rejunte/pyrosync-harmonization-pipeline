@@ -90,3 +90,104 @@ def vnp14img_qa_has_glint_expr(qa_col: str = "qa_raw") -> pl.Expr:
 def vnp14img_qa_has_bowtie_expr(qa_col: str = "qa_raw") -> pl.Expr:
     """Returns True when VIIRS L2 VNP14IMG algorithm QA residual bow-tie bit 22 is set."""
     return _bitmask_nonzero(qa_col, _VNP14IMG_BOWTIE_BIT)
+
+
+def classify_mask_pixels(
+    lf: pl.LazyFrame,
+    *,
+    sensor_col: str = "sensor_code",
+    product_col: str = "source_product",
+    fire_mask_col: str = "fire_mask_code",
+    qa_col: str = "qa_raw",
+) -> pl.LazyFrame:
+    """Applies mutually exclusive FireMask+QA precedence flags across MODIS and VIIRS."""
+    is_modis = pl.col(sensor_col).str.to_uppercase().str.starts_with("MODIS")
+    is_swath_l2 = (~is_modis) & pl.col(product_col).str.to_uppercase().str.contains("IMG")
+    is_l3_viirs = (~is_modis) & (~is_swath_l2)
+
+    fire_cond = pl.col(fire_mask_col).is_in([7, 8, 9])
+    bowtie_cond = (pl.col(fire_mask_col) == 1) | (is_swath_l2 & vnp14img_qa_has_bowtie_expr(qa_col))
+    glint_cond = (
+        (pl.col(fire_mask_col) == 2)
+        | (is_l3_viirs & vnp14a1_qa_has_glint_expr(qa_col))
+        | (is_swath_l2 & vnp14img_qa_has_glint_expr(qa_col))
+    )
+    cloud_cond = (pl.col(fire_mask_col) == 4) | (
+        is_l3_viirs & vnp14a1_qa_has_adjacent_cloud_expr(qa_col)
+    )
+    water_cond = (
+        (pl.col(fire_mask_col) == 3)
+        | (is_modis & modis_qa_is_water_expr(qa_col))
+        | (is_l3_viirs & vnp14a1_qa_is_water_expr(qa_col))
+    )
+    qa_nominal_expr = (
+        pl.when(is_modis)
+        .then(modis_qa_is_valid_expr(qa_col))
+        .when(is_swath_l2)
+        .then(vnp14img_qa_is_nominal_expr(qa_col))
+        .otherwise(vnp14a1_qa_is_valid_land_expr(qa_col))
+    )
+
+    return (
+        lf.with_columns(
+            pl.when(is_modis)
+            .then(pl.lit("MODIS"))
+            .otherwise(pl.lit("VIIRS"))
+            .alias("sensor_family"),
+            fire_cond.alias("_is_fire"),
+            bowtie_cond.alias("_raw_bowtie"),
+            glint_cond.alias("_raw_glint"),
+            cloud_cond.alias("_raw_cloud"),
+            water_cond.alias("_raw_water"),
+            qa_nominal_expr.alias("_is_qa_nominal"),
+        )
+        .with_columns(
+            ((~pl.col("_is_fire")) & pl.col("_raw_bowtie")).alias("_is_bowtie"),
+        )
+        .with_columns(
+            ((~pl.col("_is_fire")) & (~pl.col("_is_bowtie")) & pl.col("_raw_glint")).alias(
+                "_is_glint"
+            ),
+        )
+        .with_columns(
+            (
+                (~pl.col("_is_fire"))
+                & (~pl.col("_is_bowtie"))
+                & (~pl.col("_is_glint"))
+                & pl.col("_raw_cloud")
+            ).alias("_is_cloud"),
+        )
+        .with_columns(
+            (
+                (~pl.col("_is_fire"))
+                & (~pl.col("_is_bowtie"))
+                & (~pl.col("_is_glint"))
+                & (~pl.col("_is_cloud"))
+                & pl.col("_raw_water")
+            ).alias("_is_water"),
+        )
+        .with_columns(
+            (
+                (~pl.col("_is_fire"))
+                & (~pl.col("_is_bowtie"))
+                & (~pl.col("_is_glint"))
+                & (~pl.col("_is_cloud"))
+                & (~pl.col("_is_water"))
+                & (pl.col(fire_mask_col) == 5)
+                & pl.col("_is_qa_nominal")
+            ).alias("_is_clear_land"),
+        )
+        .with_columns(
+            (
+                ~(
+                    pl.col("_is_fire")
+                    | pl.col("_is_bowtie")
+                    | pl.col("_is_glint")
+                    | pl.col("_is_cloud")
+                    | pl.col("_is_water")
+                    | pl.col("_is_clear_land")
+                )
+            ).alias("_is_unprocessed"),
+            ((pl.col(fire_mask_col) != 0) & pl.col("_is_qa_nominal")).alias("_is_qa_valid"),
+        )
+    )

@@ -62,6 +62,25 @@ class WatermarkService:
 
         return cutoffs_by_family, max_sp_by_product
 
+    def finalized_cutoffs_for_shards(
+        self,
+        shard_ids: Sequence[str],
+        families: Sequence[SensorFamily],
+    ) -> dict[str, dict[str, date]]:
+        """Returns currently committed SQLite SP watermark cutoffs keyed by shard_id."""
+        result: dict[str, dict[str, date]] = {}
+        for sid in shard_ids:
+            fam_map: dict[str, date] = {}
+            for fam in families:
+                wm = self._checkpoints.get_watermark(fam, sid)
+                fam_map[fam.value] = (
+                    wm.sp_finalized_watermark
+                    if wm is not None and wm.sp_finalized_watermark is not None
+                    else date(1970, 1, 1)
+                )
+            result[sid] = fam_map
+        return result
+
     def split_window_by_tier(
         self,
         window: DateWindow,
@@ -80,7 +99,7 @@ class WatermarkService:
     def detect_backfill_scope(
         self,
         sensor_family: SensorFamily,
-        region_id: str,
+        shard_id: str,
         new_sp_cutoff: date,
         *,
         default_lookback_days: int = 120,
@@ -89,7 +108,7 @@ class WatermarkService:
         if new_sp_cutoff <= date(1970, 1, 1):
             return None
 
-        existing = self._checkpoints.get_watermark(sensor_family, region_id)
+        existing = self._checkpoints.get_watermark(sensor_family, shard_id)
         if existing is None:
             start = max(date(1970, 1, 2), new_sp_cutoff - timedelta(days=default_lookback_days))
             return DateWindow(min(start, new_sp_cutoff), new_sp_cutoff)
@@ -112,17 +131,17 @@ class WatermarkService:
     def advance_watermark(
         self,
         sensor_family: SensorFamily,
-        region_id: str,
+        shard_id: str,
         *,
         sp_finalized: date | None = None,
         nrt_end: date | None = None,
         availability_max_sp: date | None = None,
     ) -> PartitionWatermark:
-        """Monotonically advances persisted SP and NRT watermarks for (sensor_family, region)."""
-        existing = self._checkpoints.get_watermark(sensor_family, region_id)
+        """Monotonically advances persisted SP and NRT watermarks for (sensor_family, shard)."""
+        existing = self._checkpoints.get_watermark(sensor_family, shard_id)
         updated = PartitionWatermark(
             sensor_family=sensor_family,
-            region_id=region_id,
+            shard_id=shard_id,
             sp_finalized_watermark=_max_optional_date(
                 existing.sp_finalized_watermark if existing else None,
                 sp_finalized,

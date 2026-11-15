@@ -11,7 +11,7 @@ from typing import Any
 import polars as pl
 
 from pyrosync.domain.contracts.arrow_schemas import BRONZE_POWER_ARROW_SCHEMA
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SourceAPI
 from pyrosync.domain.models.value_objects import (
     BoundingBox,
@@ -109,7 +109,7 @@ def snap_merra2_points(bbox: BoundingBox) -> list[tuple[float, float]]:
 
 
 def plan_power_tiles(
-    region_id: str,
+    shard_id: str,
     bbox: BoundingBox,
     *,
     point_fallback: bool = False,
@@ -128,7 +128,7 @@ def plan_power_tiles(
             )
             tiles.append(
                 SpatialTile(
-                    tile_id=f"{region_id}_point_{idx:03d}",
+                    tile_id=f"{shard_id}_point_{idx:03d}",
                     bbox=pt_box,
                     center_lat=pt_lat,
                     center_lon=pt_lon,
@@ -145,7 +145,7 @@ def plan_power_tiles(
             c_lat, c_lon = sub_box.center
             result.append(
                 SpatialTile(
-                    tile_id=f"{region_id}_pwr_r{row_idx:02d}_c{col_idx:02d}",
+                    tile_id=f"{shard_id}_pwr_r{row_idx:02d}_c{col_idx:02d}",
                     bbox=sub_box,
                     center_lat=c_lat,
                     center_lon=c_lon,
@@ -180,7 +180,7 @@ class PowerExtractor(DataExtractorPort):
 
     async def extract_partition(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         window: DateWindow,
         tile: SpatialTile | None,
         product: str,
@@ -190,14 +190,14 @@ class PowerExtractor(DataExtractorPort):
         max_ready = self._today_fn() - timedelta(days=self._merra2_lag_days)
         effective_end = min(window.end, max_ready)
         partition_key = (
-            f"region_id={region.region_id}/year={window.start.year}/month={window.start.month}"
+            f"shard_id={shard.shard_id}/year={window.start.year}/month={window.start.month}"
         )
         tile_tag = tile.tile_id if tile is not None else "regional"
-        raw_bbox = tile.bbox if tile is not None else region.bbox
+        raw_bbox = tile.bbox if tile is not None else shard.primary_bbox
 
         if window.start > effective_end:
             empty_audit = IngestionAudit(
-                ingestion_id=f"power-{region.region_id}-{tile_tag}-{window.start:%Y%m%d}-{run_id}",
+                ingestion_id=f"power-{shard.shard_id}-{tile_tag}-{window.start:%Y%m%d}-{run_id}",
                 ingested_at_utc=datetime.now(UTC),
                 source_api=SourceAPI.POWER,
                 source_endpoint="/api/temporal/daily/regional",
@@ -247,12 +247,12 @@ class PowerExtractor(DataExtractorPort):
             raw_content = await self._fetch_regional_payload(endpoint, base_params)
 
         rel_key = (
-            f"power/{region.region_id}/{window.start.isoformat()}_"
+            f"power/{shard.shard_id}/{window.start.isoformat()}_"
             f"{effective_end.isoformat()}_{tile_tag}_{run_id}.json"
         )
         blob_uri, sha256 = self._raw_blob_store.put_bytes(rel_key, raw_content)
         audit = IngestionAudit(
-            ingestion_id=f"power-{region.region_id}-{tile_tag}-{window.start:%Y%m%d}-{run_id}",
+            ingestion_id=f"power-{shard.shard_id}-{tile_tag}-{window.start:%Y%m%d}-{run_id}",
             ingested_at_utc=datetime.now(UTC),
             source_api=SourceAPI.POWER,
             source_endpoint=endpoint,
@@ -262,7 +262,7 @@ class PowerExtractor(DataExtractorPort):
             payload_checksum_sha256=sha256,
             raw_blob_uri=blob_uri,
         )
-        lf = decode_power_regional_geojson(raw_content, audit, region_id=region.region_id)
+        lf = decode_power_regional_geojson(raw_content, audit, shard_id=shard.shard_id)
         return lf, audit
 
     async def _fetch_regional_payload(

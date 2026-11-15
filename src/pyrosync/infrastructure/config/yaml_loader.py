@@ -1,7 +1,8 @@
-"""Pydantic YAML validation models and typed loaders for regions, sensors, and harmonization."""
+"""Pydantic YAML validation models and typed loaders for shards, sensors, and harmonization."""
 
 from __future__ import annotations
 
+import re
 from datetime import date
 from pathlib import Path
 from typing import Literal
@@ -10,7 +11,7 @@ import yaml
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from pyrosync.domain.exceptions import ConfigurationError
-from pyrosync.domain.models.entities import RegionSpec, SensorEpoch, SensorSpec
+from pyrosync.domain.models.entities import AoiPresetSpec, SensorEpoch, SensorSpec
 from pyrosync.domain.models.enums import SensorFamily
 from pyrosync.domain.models.value_objects import BoundingBox
 
@@ -55,58 +56,6 @@ class GeoJsonPolygonConfig(BaseModel):
         return self
 
 
-class RegionConfig(BaseModel):
-    """Validated AOI region specification from regions.yaml."""
-
-    region_id: str = Field(..., pattern=r"^[a-z0-9_]+$")
-    display_name: str = Field(..., min_length=1)
-    bbox: BBoxConfig
-    geojson_polygon: GeoJsonPolygonConfig | None = None
-    h3_resolution: int = Field(default=7, ge=5, le=9)
-    sub_h3_resolution: int = Field(default=8, ge=6, le=10)
-    timezone_iana: str = Field(..., min_length=1)
-    fire_season_months: list[int] = Field(..., min_length=1)
-
-    @model_validator(mode="after")
-    def _validate_region_invariants(self) -> RegionConfig:
-        if self.sub_h3_resolution < self.h3_resolution:
-            raise ValueError("sub_h3_resolution must be >= h3_resolution")
-        if any(not 1 <= month <= 12 for month in self.fire_season_months):
-            raise ValueError(f"Invalid fire_season_months entries: {self.fire_season_months}")
-        return self
-
-    def to_domain(self) -> RegionSpec:
-        return RegionSpec(
-            region_id=self.region_id,
-            display_name=self.display_name,
-            bbox=self.bbox.to_domain(),
-            h3_resolution=self.h3_resolution,
-            sub_h3_resolution=self.sub_h3_resolution,
-            timezone_iana=self.timezone_iana,
-            fire_season_months=tuple(self.fire_season_months),
-            geojson_polygon=(
-                self.geojson_polygon.model_dump() if self.geojson_polygon is not None else None
-            ),
-        )
-
-
-class RegionsManifest(BaseModel):
-    """Root schema for configs/regions.yaml."""
-
-    regions: list[RegionConfig] = Field(..., min_length=1)
-
-    @model_validator(mode="after")
-    def _validate_unique_region_ids(self) -> RegionsManifest:
-        seen: set[str] = set()
-        for region in self.regions:
-            if region.region_id == "__sentinel__":
-                raise ValueError("region_id '__sentinel__' is reserved")
-            if region.region_id in seen:
-                raise ValueError(f"Duplicate region_id in regions manifest: {region.region_id!r}")
-            seen.add(region.region_id)
-        return self
-
-
 class SensorEpochConfig(BaseModel):
     """Orbital-drift validity epoch from sensors.yaml."""
 
@@ -143,6 +92,10 @@ class SensorConfig(BaseModel):
     cmr_gridded_short_name: str | None = None
     cmr_swath_short_name: str | None = None
     cmr_geo_short_name: str | None = None
+    cmr_version: str | None = None
+    composite_days: int = Field(default=1, ge=1, le=366)
+    mpc_stac_collection: str | None = None
+    ornl_fallback_enabled: bool = False
     nadir_res_m: int = Field(..., gt=0)
     nadir_area_km2: float = Field(..., gt=0.0)
     orbital_altitude_km: float = Field(..., gt=0.0)
@@ -162,6 +115,10 @@ class SensorConfig(BaseModel):
             cmr_gridded_short_name=self.cmr_gridded_short_name,
             cmr_swath_short_name=self.cmr_swath_short_name,
             cmr_geo_short_name=self.cmr_geo_short_name,
+            cmr_version=self.cmr_version,
+            composite_days=self.composite_days,
+            mpc_stac_collection=self.mpc_stac_collection,
+            ornl_fallback_enabled=self.ornl_fallback_enabled,
             nadir_res_m=self.nadir_res_m,
             nadir_area_km2=self.nadir_area_km2,
             orbital_altitude_km=self.orbital_altitude_km,
@@ -205,18 +162,117 @@ class StDbscanConfig(BaseModel):
     halo_hours: int = Field(default=24, ge=1)
 
 
+class AoiPresetConfig(BaseModel):
+    """Named virtual AOI query preset mapped dynamically to planetary shards."""
+
+    display_name: str = Field(..., min_length=1)
+    bbox: BBoxConfig
+    geojson_polygon: GeoJsonPolygonConfig | None = None
+    timezone_iana: str = Field(..., min_length=1)
+    fire_season_months: list[int] = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_months(self) -> AoiPresetConfig:
+        if any(not 1 <= month <= 12 for month in self.fire_season_months):
+            raise ValueError(f"Invalid fire_season_months entries: {self.fire_season_months}")
+        return self
+
+    def to_domain(self, preset_id: str) -> AoiPresetSpec:
+        return AoiPresetSpec(
+            preset_id=preset_id,
+            display_name=self.display_name,
+            bbox=self.bbox.to_domain(),
+            timezone_iana=self.timezone_iana,
+            fire_season_months=tuple(self.fire_season_months),
+            geojson_polygon=(
+                self.geojson_polygon.model_dump() if self.geojson_polygon is not None else None
+            ),
+        )
+
+
+_PRESET_ID_RE = re.compile(r"^[a-z0-9_]+$")
+
+
+class ShardsManifest(BaseModel):
+    """Root schema for configs/shards.yaml."""
+
+    shard_resolution: int = Field(default=1, ge=0, le=3)
+    grid_resolution: int = Field(default=6, ge=4, le=8)
+    detection_h3_resolution: int = Field(default=7, ge=5, le=9)
+    sub_h3_resolution: int = Field(default=8, ge=6, le=10)
+    exclude_antarctica: bool = True
+    min_lat: float = Field(default=-60.0, ge=-90.0, le=90.0)
+    max_lat: float = Field(default=85.0, ge=-90.0, le=90.0)
+    coastal_ring_buffer: int = Field(default=1, ge=0, le=3)
+    lut_dir: Path = Path("data/reference/sinusoidal_h3_lut")
+    aoi_presets: dict[str, AoiPresetConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_invariants(self) -> ShardsManifest:
+        if self.min_lat >= self.max_lat:
+            raise ValueError("min_lat must be < max_lat")
+        if not (
+            self.shard_resolution
+            < self.grid_resolution
+            <= self.detection_h3_resolution
+            <= self.sub_h3_resolution
+        ):
+            raise ValueError("Resolutions must satisfy shard < grid <= detection_h3 <= sub_h3")
+        for preset_id in self.aoi_presets:
+            if preset_id == "__sentinel__" or not _PRESET_ID_RE.match(preset_id):
+                raise ValueError(f"Invalid aoi_preset key: {preset_id!r}")
+        return self
+
+    def presets_to_domain(self) -> dict[str, AoiPresetSpec]:
+        return {preset_id: cfg.to_domain(preset_id) for preset_id, cfg in self.aoi_presets.items()}
+
+
+class MlFeaturesConfig(BaseModel):
+    """Causal ML feature assembly parameters from harmonization.yaml."""
+
+    rolling_windows_days: list[int] = Field(default_factory=lambda: [7, 14, 30], min_length=1)
+    dry_streak_lookback_days: int = Field(default=180, ge=30, le=365)
+    neighbor_k_rings: list[int] = Field(default_factory=lambda: [1, 2], min_length=1)
+    vi_composite_shift_days: int = Field(default=16, ge=0, le=64)
+    negative_sample_rate_valid_zero: float = Field(default=0.02, gt=0.0, le=1.0)
+    sp_train_only: bool = True
+    feature_spec_version: str = Field(default="v1.0", min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_positive_windows(self) -> MlFeaturesConfig:
+        if any(w < 1 for w in self.rolling_windows_days):
+            raise ValueError("rolling_windows_days entries must be >= 1")
+        if any(k < 1 for k in self.neighbor_k_rings):
+            raise ValueError("neighbor_k_rings entries must be >= 1")
+        return self
+
+
+class StorageTieringConfig(BaseModel):
+    """Cold object-store and hot Neon PostgreSQL TTL tiering defaults."""
+
+    cold_backend: Literal["local", "s3"] = "local"
+    hot_window_detections_days: int = Field(default=30, ge=1)
+    hot_window_events_days: int = Field(default=90, ge=1)
+    hot_window_grid_alerts_days: int = Field(default=7, ge=1)
+    hot_window_forecasts_days: int = Field(default=7, ge=1)
+    hot_forecast_min_prob: float = Field(default=0.15, ge=0.0, le=1.0)
+
+
 class HarmonizationConfig(BaseModel):
     """Validated harmonization rules from harmonization.yaml."""
 
     sp_safety_lag_days: int = Field(default=2, ge=0, le=14)
     nrt_safety_lag_hours: int = Field(default=6, ge=0, le=48)
     merra2_reanalysis_lag_days: int = Field(default=3, ge=1, le=10)
-    spatial_strategy: Literal["h3_grid", "st_dbscan"] = "st_dbscan"
+    spatial_strategy: Literal["st_dbscan", "h3_grid", "unclustered"] = "st_dbscan"
+    grid_resolution: int = Field(default=6, ge=4, le=8)
     clear_land_threshold: float = Field(default=0.50, gt=0.0, le=1.0)
     min_ipw_clear_fraction: float = Field(default=0.10, gt=0.0, le=1.0)
     modis_equiv_mdl_mw: float = Field(default=7.5, gt=0.0)
     st_dbscan: StDbscanConfig
     frp_calibration: dict[Literal["MODIS", "VIIRS"], FrpCoeffConfig]
+    ml_features: MlFeaturesConfig = Field(default_factory=MlFeaturesConfig)
+    storage_tiering: StorageTieringConfig = Field(default_factory=StorageTieringConfig)
 
     @model_validator(mode="after")
     def _validate_frp_families(self) -> HarmonizationConfig:
@@ -236,12 +292,6 @@ def load_yaml_model[TModel: BaseModel](path: Path, model_cls: type[TModel]) -> T
         raise ConfigurationError(f"Failed to load configuration from {path}: {exc}") from exc
 
 
-def load_regions(config_dir: Path) -> list[RegionSpec]:
-    """Loads and validates configs/regions.yaml into domain RegionSpec entities."""
-    manifest = load_yaml_model(config_dir / "regions.yaml", RegionsManifest)
-    return [region.to_domain() for region in manifest.regions]
-
-
 def load_sensors(config_dir: Path) -> list[SensorSpec]:
     """Loads and validates configs/sensors.yaml into domain SensorSpec entities."""
     manifest = load_yaml_model(config_dir / "sensors.yaml", SensorsManifest)
@@ -251,3 +301,8 @@ def load_sensors(config_dir: Path) -> list[SensorSpec]:
 def load_harmonization_config(config_dir: Path) -> HarmonizationConfig:
     """Loads and validates configs/harmonization.yaml."""
     return load_yaml_model(config_dir / "harmonization.yaml", HarmonizationConfig)
+
+
+def load_shards_manifest(config_dir: Path) -> ShardsManifest:
+    """Loads and validates configs/shards.yaml."""
+    return load_yaml_model(config_dir / "shards.yaml", ShardsManifest)

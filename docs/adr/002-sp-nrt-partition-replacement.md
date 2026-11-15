@@ -15,14 +15,15 @@ Row-level spatial-key deduplication fails under SP backfill:
 
 1. **Lag-Buffered Watermark Boundary (`sp_safety_lag_days: 2`)**:
    - `WatermarkService.resolve_sp_cutoffs()` queries FIRMS `GET /api/data_availability/csv/{MAP_KEY}/all` per product and computes `sp_cutoff_date(family) = min(max_sp_date) - sp_safety_lag_days` (`2` days default, conservative buffer against partial-day SP publication).
-   - `SqliteCheckpointStore` persists `sp_finalized_watermark` and `nrt_watermark` monotonically per `(sensor_family, region_id)`.
+   - `SqliteCheckpointStore` persists `sp_finalized_watermark` and `nrt_watermark` monotonically per `(sensor_family, shard_id)`.
 2. **Partition-Grain SP Exclusivity (`WatermarkSupersedingStrategy`)**:
    - For `(sensor_family, acq_date)` on or before `sp_confirmed_cutoffs[sensor_family]`, ONLY `processing_tier == "SP"` rows survive; all `NRT` rows in confirmed dates are excluded.
    - Above `sp_confirmed_cutoffs`, confirmed `SP` partitions take precedence whenever `SP` records exist on `(sensor_family, acq_date)`, falling back to `NRT` otherwise and breaking intra-tier collisions deterministically by `(tier_rank ASC, confidence_pct DESC, ingested_at_utc DESC)`.
 3. **Sub-Month Selective Replacement & Explicit 0-Row Leaf/Ghost Retirement**:
-   - When `SpBackfillReconcilerUseCase` ingests an incremental SP backfill slice `(prev_sp + 1 .. new_sp_cutoff)`, `BronzeIngestionUseCase` selectively replaces only overlapping `(obs_date, source_product)` rows within the target `(region_id, year, month)` Parquet partition, preserving earlier finalized days and trailing NRT days in the same month.
-   - `AtomicPartitionedParquetRepository.write_partitioned_atomic(..., replace_partitions=True, target_partitions=...)` unlinks stale target leaf directories whenever recomputation yields 0 rows for an explicitly targeted `(region_id, year, month)` or `(region_id, year)` partition.
-   - `GoldHarmonizationUseCase._reconcile_dim_fire_event()` scans surviving `fact_fire_detections` across all partitions of `region_id`, recomputes `dim_fire_event` from ground truth, and replaces all `prior_event_years | touched_event_years | new_event_years`, cleanly retiring any NRT-only cluster whose detections vanished under SP backfill.
+   - When `SpBackfillReconcilerUseCase` ingests an incremental SP backfill slice `(prev_sp + 1 .. new_sp_cutoff)`, `BronzeIngestionUseCase` selectively replaces only overlapping `(obs_date, source_product, optional longitude band bbox)` rows within the target `(shard_id, year, month)` Parquet partition, preserving earlier finalized days and trailing NRT days in the same month without wiping meridian-straddling neighbor bands.
+   - `AtomicPartitionedParquetRepository.write_partitioned_atomic(..., replace_partitions=True, target_partitions=...)` (and `ObjectStorageParquetRepository`) unlinks stale target leaf directories whenever recomputation yields 0 rows for an explicitly targeted `(shard_id, year, month)` or `(shard_id, year)` partition.
+   - `GoldHarmonizationUseCase._reconcile_dim_fire_event()` scans surviving `fact_fire_detections` across all partitions of `shard_id`, recomputes `dim_fire_event` from ground truth, and replaces all `prior_event_years | touched_event_years | new_event_years`, cleanly retiring any NRT-only cluster whose detections vanished under SP backfill.
+   - Downstream `ml_grid_daily_features` tags `is_sp_finalized` (`sp_leakage_guard`) so supervised training (`train_eligible`) never mixes provisional NRT hotspots when `sp_train_only=true`.
 
 ## Consequences
 

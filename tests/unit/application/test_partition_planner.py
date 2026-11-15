@@ -11,9 +11,9 @@ from pyrosync.application.coordination.partition_planner import (
     format_modis_julian_date,
     iter_month_windows,
 )
-from pyrosync.domain.models.entities import RegionSpec, SensorEpoch, SensorSpec
+from pyrosync.domain.models.entities import SensorEpoch, SensorSpec, SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SensorFamily, SourceAPI
-from pyrosync.domain.models.value_objects import BoundingBox
+from pyrosync.domain.models.value_objects import GeoSpan
 from pyrosync.domain.ports.decoders import SpatialTileResolverPort
 
 
@@ -22,29 +22,33 @@ class _StubTileResolver(SpatialTileResolverPort):
         self._tiles = tiles
         self.calls: list[str] = []
 
-    def resolve_sinusoidal_tiles(self, region: RegionSpec) -> tuple[str, ...]:
-        self.calls.append(region.region_id)
+    def resolve_sinusoidal_tiles(self, shard: SpatialShardSpec) -> tuple[str, ...]:
+        self.calls.append(shard.shard_id)
         return self._tiles
 
 
-def _make_regions() -> tuple[RegionSpec, RegionSpec]:
-    wide = RegionSpec(
-        region_id="cerrado_test",
-        display_name="Cerrado Wide",
-        bbox=BoundingBox(west=-50.0, south=-16.0, east=-41.5, north=-10.0),
-        h3_resolution=7,
-        sub_h3_resolution=8,
-        timezone_iana="America/Sao_Paulo",
-        fire_season_months=(8, 9, 10),
+def _make_shards() -> tuple[SpatialShardSpec, SpatialShardSpec]:
+    wide = SpatialShardSpec(
+        shard_id="81817ffffffffff",
+        shard_resolution=1,
+        center_lat=-13.0,
+        center_lon=-45.75,
+        span=GeoSpan(west=-50.0, south=-16.0, east=-41.5, north=-10.0),
+        neighbor_shard_ids=(),
+        intersecting_tile_ids=(),
+        is_land_bearing=True,
+        is_polar_ice=False,
     )
-    tiny = RegionSpec(
-        region_id="micro_aoi",
-        display_name="Micro AOI",
-        bbox=BoundingBox(west=-47.4, south=-15.4, east=-46.8, north=-14.9),
-        h3_resolution=7,
-        sub_h3_resolution=8,
-        timezone_iana="America/Sao_Paulo",
-        fire_season_months=(8, 9),
+    tiny = SpatialShardSpec(
+        shard_id="81813ffffffffff",
+        shard_resolution=1,
+        center_lat=-15.15,
+        center_lon=-47.1,
+        span=GeoSpan(west=-47.4, south=-15.4, east=-46.8, north=-14.9),
+        neighbor_shard_ids=(),
+        intersecting_tile_ids=(),
+        is_land_bearing=True,
+        is_polar_ice=False,
     )
     return wide, tiny
 
@@ -114,10 +118,10 @@ def test_format_modis_julian_date_and_month_windows() -> None:
 
 
 def test_firms_planner_deduplicates_modis_chunks_5d_and_splits_sp_nrt() -> None:
-    wide, _ = _make_regions()
+    wide, _ = _make_shards()
     planner = PartitionPlanner(_StubTileResolver())
     plan = planner.build_plan(
-        regions=[wide],
+        shards=[wide],
         sensors=_make_sensors(),
         start_date=date(2025, 8, 25),
         end_date=date(2025, 9, 5),
@@ -153,12 +157,12 @@ def test_firms_planner_deduplicates_modis_chunks_5d_and_splits_sp_nrt() -> None:
 
 
 def test_power_planner_tiling_clamping_point_fallback_and_lag() -> None:
-    wide, tiny = _make_regions()
+    wide, tiny = _make_shards()
     sensors = _make_sensors()
 
     planner_bbox = PartitionPlanner(_StubTileResolver(), merra2_lag_days=3)
     plan_wide = planner_bbox.build_plan(
-        regions=[wide],
+        shards=[wide],
         sensors=sensors,
         start_date=date(2025, 9, 1),
         end_date=date(2025, 9, 10),
@@ -175,7 +179,7 @@ def test_power_planner_tiling_clamping_point_fallback_and_lag() -> None:
 
     # Sub-2deg region expands to >= 2.05 when fallback=False
     plan_tiny_expand = planner_bbox.build_plan(
-        regions=[tiny],
+        shards=[tiny],
         sensors=sensors,
         start_date=date(2025, 9, 1),
         end_date=date(2025, 9, 5),
@@ -192,7 +196,7 @@ def test_power_planner_tiling_clamping_point_fallback_and_lag() -> None:
     # Sub-2deg region switches to snapped MERRA-2 point fallback when enabled
     planner_pt = PartitionPlanner(_StubTileResolver(), merra2_lag_days=3, power_point_fallback=True)
     plan_tiny_pt = planner_pt.build_plan(
-        regions=[tiny],
+        shards=[tiny],
         sensors=sensors,
         start_date=date(2025, 9, 1),
         end_date=date(2025, 9, 5),
@@ -205,7 +209,7 @@ def test_power_planner_tiling_clamping_point_fallback_and_lag() -> None:
 
     # Entire range newer than merra2_lag_days -> zero POWER units
     plan_future = planner_bbox.build_plan(
-        regions=[wide],
+        shards=[wide],
         sensors=sensors,
         start_date=date(2025, 9, 9),
         end_date=date(2025, 9, 10),
@@ -217,13 +221,13 @@ def test_power_planner_tiling_clamping_point_fallback_and_lag() -> None:
 
 
 def test_ornl_cmr_and_appeears_planning_contracts() -> None:
-    wide, _ = _make_regions()
+    wide, _ = _make_shards()
     sensors = _make_sensors()
     resolver = _StubTileResolver(tiles=("h12v10", "h13v10"))
     planner = PartitionPlanner(resolver, ornl_max_spacing_km=170.0)
 
     plan = planner.build_plan(
-        regions=[wide],
+        shards=[wide],
         sensors=sensors,
         start_date=date(2024, 12, 15),
         end_date=date(2025, 1, 10),
@@ -254,7 +258,7 @@ def test_ornl_cmr_and_appeears_planning_contracts() -> None:
     assert any(u.is_finalized_sp for u in ornl_units)
     assert any(not u.is_finalized_sp for u in ornl_units)
 
-    assert resolver.calls == ["cerrado_test"]
+    assert resolver.calls == ["81817ffffffffff"]
     assert {u.tile.tile_id for u in cmr_units if u.tile is not None} == {"h12v10", "h13v10"}
     assert {u.product for u in cmr_units} == {"VNP14A1"}
 
@@ -262,13 +266,13 @@ def test_ornl_cmr_and_appeears_planning_contracts() -> None:
     assert len(app_units) == 1 + 3 * 2
     nasadem = [u for u in app_units if u.product == "NASADEM_HGT.001"]
     assert len(nasadem) == 1
-    assert nasadem[0].partition_tuple == ("cerrado_test", 2000)
+    assert nasadem[0].partition_tuple == ("81817ffffffffff", 2000)
     assert nasadem[0].is_finalized_sp is True
 
     # Swath mode uses cmr_swath_short_name and tile=None; include_static=False suppresses AppEEARS
     swath_planner = PartitionPlanner(resolver, cmr_mask_mode="swath_375m")
     swath_plan = swath_planner.build_plan(
-        regions=[wide],
+        shards=[wide],
         sensors=sensors,
         start_date=date(2025, 1, 1),
         end_date=date(2025, 1, 5),

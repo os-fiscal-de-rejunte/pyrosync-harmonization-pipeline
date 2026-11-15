@@ -24,7 +24,7 @@ from pyrosync.infrastructure.persistence.parquet_repository import (
 def _sample_bronze_firms_lf(month: int, ingestion_id: str = "ing-1") -> pl.LazyFrame:
     return pl.DataFrame(
         {
-            "region_id": ["cerrado_matopiba"],
+            "shard_id": ["81817ffffffffff"],
             "year": [2025],
             "month": [month],
             "latitude": [-10.25],
@@ -48,7 +48,7 @@ def _sample_bronze_firms_lf(month: int, ingestion_id: str = "ing-1") -> pl.LazyF
             "source_endpoint": ["api/area/csv"],
             "source_product": ["MODIS_SP"],
             "processing_tier": ["SP"],
-            "partition_key": [f"region_id=cerrado_matopiba/year=2025/month={month}"],
+            "partition_key": [f"shard_id=81817ffffffffff/year=2025/month={month}"],
             "payload_checksum_sha256": ["deadbeef" * 8],
             "raw_blob_uri": ["file:///tmp/blob.csv"],
         }
@@ -65,19 +65,19 @@ def test_scan_uninitialized_and_partitioned_roundtrip_dtypes(
 
     empty_lf = repo.scan(
         "bronze_firms_hotspots",
-        columns=["region_id", "year", "month", "frp"],
+        columns=["shard_id", "year", "month", "frp"],
         filters=pl.col("year") == 2025,
         expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
     )
     assert empty_lf.collect_schema() == pl.Schema(
-        {"region_id": pl.String, "year": pl.Int16, "month": pl.Int8, "frp": pl.Float32}
+        {"shard_id": pl.String, "year": pl.Int16, "month": pl.Int8, "frp": pl.Float32}
     )
     assert empty_lf.collect().height == 0
 
     rows = repo.write_partitioned_atomic(
         _sample_bronze_firms_lf(month=9),
         dataset_name="bronze_firms_hotspots",
-        partition_cols=["region_id", "year", "month"],
+        partition_cols=["shard_id", "year", "month"],
         expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
         run_id="run-001",
     )
@@ -85,7 +85,7 @@ def test_scan_uninitialized_and_partitioned_roundtrip_dtypes(
     leaf = (
         lakehouse_dirs["bronze"]
         / "bronze_firms_hotspots"
-        / format_hive_relpath(["region_id", "year", "month"], ("cerrado_matopiba", 2025, 9))
+        / format_hive_relpath(["shard_id", "year", "month"], ("81817ffffffffff", 2025, 9))
     )
     assert leaf.is_dir()
     staging_root = lakehouse_dirs["bronze"] / "bronze_firms_hotspots" / ".staging"
@@ -141,7 +141,7 @@ def test_unpartitioned_roundtrip_and_zero_row_sp_backfill_retirement(
     bronze_repo.write_partitioned_atomic(
         _sample_bronze_firms_lf(month=9, ingestion_id="nrt-only"),
         dataset_name="bronze_firms_hotspots",
-        partition_cols=["region_id", "year", "month"],
+        partition_cols=["shard_id", "year", "month"],
         expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
         run_id="run-nrt",
     )
@@ -149,11 +149,11 @@ def test_unpartitioned_roundtrip_and_zero_row_sp_backfill_retirement(
     retired_rows = bronze_repo.write_partitioned_atomic(
         empty_sp_lf,
         dataset_name="bronze_firms_hotspots",
-        partition_cols=["region_id", "year", "month"],
+        partition_cols=["shard_id", "year", "month"],
         expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
         run_id="run-sp-empty",
         replace_partitions=True,
-        target_partitions=[("cerrado_matopiba", 2025, 9)],
+        target_partitions=[("81817ffffffffff", 2025, 9)],
     )
     assert retired_rows == 0
     assert (
@@ -206,7 +206,7 @@ def test_schema_contract_violation_cleans_staging_without_touching_live_leaf(
     repo.write_partitioned_atomic(
         _sample_bronze_firms_lf(month=8, ingestion_id="live-v1"),
         dataset_name="bronze_firms_hotspots",
-        partition_cols=["region_id", "year", "month"],
+        partition_cols=["shard_id", "year", "month"],
         expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
         run_id="run-live",
     )
@@ -219,7 +219,7 @@ def test_schema_contract_violation_cleans_staging_without_touching_live_leaf(
         repo.write_partitioned_atomic(
             _sample_bronze_firms_lf(month=8, ingestion_id="bad-v2"),
             dataset_name="bronze_firms_hotspots",
-            partition_cols=["region_id", "year", "month"],
+            partition_cols=["shard_id", "year", "month"],
             expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
             run_id="run-bad",
         )
@@ -247,7 +247,7 @@ def test_multi_leaf_failure_triggers_reverse_rollback(
     repo.write_partitioned_atomic(
         initial,
         dataset_name="bronze_firms_hotspots",
-        partition_cols=["region_id", "year", "month"],
+        partition_cols=["shard_id", "year", "month"],
         expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
         run_id="run-init",
     )
@@ -272,14 +272,14 @@ def test_multi_leaf_failure_triggers_reverse_rollback(
         repo.write_partitioned_atomic(
             two_leaf_update,
             dataset_name="bronze_firms_hotspots",
-            partition_cols=["region_id", "year", "month"],
+            partition_cols=["shard_id", "year", "month"],
             expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
             run_id="run-fail-two-leaves",
             replace_partitions=True,
             target_partitions=[
-                ("cerrado_matopiba", 2025, 8),
-                ("cerrado_matopiba", 2025, 9),
-                ("cerrado_matopiba", 2025, 10),
+                ("81817ffffffffff", 2025, 8),
+                ("81817ffffffffff", 2025, 9),
+                ("81817ffffffffff", 2025, 10),
             ],
         )
 
@@ -299,7 +299,7 @@ def test_non_nullable_partition_and_data_nulls_raise_without_clobbering_live(
     repo.write_partitioned_atomic(
         _sample_bronze_firms_lf(month=8, ingestion_id="live-v1"),
         dataset_name="bronze_firms_hotspots",
-        partition_cols=["region_id", "year", "month"],
+        partition_cols=["shard_id", "year", "month"],
         expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
         run_id="run-live",
     )
@@ -311,7 +311,7 @@ def test_non_nullable_partition_and_data_nulls_raise_without_clobbering_live(
         repo.write_partitioned_atomic(
             null_lat_lf,
             dataset_name="bronze_firms_hotspots",
-            partition_cols=["region_id", "year", "month"],
+            partition_cols=["shard_id", "year", "month"],
             expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
             run_id="run-null-lat",
         )
@@ -325,11 +325,11 @@ def test_non_nullable_partition_and_data_nulls_raise_without_clobbering_live(
         repo.write_partitioned_atomic(
             null_year_lf,
             dataset_name="bronze_firms_hotspots",
-            partition_cols=["region_id", "year", "month"],
+            partition_cols=["shard_id", "year", "month"],
             expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
             run_id="run-null-year",
             replace_partitions=True,
-            target_partitions=[("cerrado_matopiba", 2025, 8)],
+            target_partitions=[("81817ffffffffff", 2025, 8)],
         )
 
     dataset_root = lakehouse_dirs["bronze"] / "bronze_firms_hotspots"
@@ -376,7 +376,7 @@ def test_append_mode_guard_and_multi_batch_same_run_id(
         repo.write_partitioned_atomic(
             _sample_bronze_firms_lf(month=9, ingestion_id=batch_id),
             dataset_name="bronze_firms_hotspots",
-            partition_cols=["region_id", "year", "month"],
+            partition_cols=["shard_id", "year", "month"],
             expected_arrow_schema=BRONZE_FIRMS_ARROW_SCHEMA,
             run_id="same-run",
             replace_partitions=False,

@@ -111,6 +111,57 @@ class AtomicPartitionedParquetRepository(PartitionedParquetRepositoryPort):
             if dataset_dir.exists()
             else []
         )
+        return self._scan_files(
+            dataset_dir=dataset_dir,
+            data_files=data_files,
+            columns=columns,
+            filters=filters,
+            expected_arrow_schema=expected_arrow_schema,
+        )
+
+    def scan_partitions(
+        self,
+        dataset_name: str,
+        partition_cols: Sequence[str],
+        partitions: Sequence[tuple[str | int, ...]],
+        columns: Sequence[str] | None = None,
+        filters: pl.Expr | None = None,
+        expected_arrow_schema: pa.Schema | None = None,
+    ) -> pl.LazyFrame:
+        if not partition_cols:
+            return self.scan(
+                dataset_name=dataset_name,
+                columns=columns,
+                filters=filters,
+                expected_arrow_schema=expected_arrow_schema,
+            )
+        dataset_dir = self._base_dir / dataset_name
+        data_files: list[str] = []
+        if dataset_dir.exists():
+            seen_leaves: set[Path] = set()
+            for part_tuple in partitions:
+                leaf_dir = dataset_dir / format_hive_relpath(partition_cols, part_tuple)
+                if leaf_dir in seen_leaves or not leaf_dir.exists():
+                    continue
+                seen_leaves.add(leaf_dir)
+                data_files.extend(str(p) for p in sorted(leaf_dir.glob("*.parquet")))
+        return self._scan_files(
+            dataset_dir=dataset_dir,
+            data_files=data_files,
+            columns=columns,
+            filters=filters,
+            expected_arrow_schema=expected_arrow_schema,
+        )
+
+    def _scan_files(
+        self,
+        *,
+        dataset_dir: Path,
+        data_files: list[str],
+        columns: Sequence[str] | None,
+        filters: pl.Expr | None,
+        expected_arrow_schema: pa.Schema | None,
+    ) -> pl.LazyFrame:
         if not data_files:
             if expected_arrow_schema is not None:
                 empty_lf = pl.LazyFrame(schema=arrow_schema_to_polars(expected_arrow_schema))

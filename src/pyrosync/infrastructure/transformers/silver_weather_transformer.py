@@ -27,7 +27,7 @@ _POWER_VAR_PAIRS: tuple[tuple[str, str], ...] = (
     ("gwetroot_raw", "gwetroot_frac"),
 )
 _REQUIRED_BRONZE_POWER_COLS: tuple[str, ...] = (
-    "region_id",
+    "shard_id",
     "merra2_lat",
     "merra2_lon",
     "obs_date_yyyymmdd",
@@ -48,13 +48,20 @@ def snap_merra2_coords_exprs(
     lat_col: str = "merra2_lat",
     lon_col: str = "merra2_lon",
 ) -> tuple[pl.Expr, pl.Expr]:
-    """Snaps WGS84 coordinates onto the 0.5 x 0.625 deg MERRA-2 lattice, normalizing -0.0 -> 0.0."""
+    """Snaps WGS84 coordinates onto the 0.5 x 0.625 deg MERRA-2 lattice (-0.0->0, 180->-180)."""
     raw_lat = pl.col(lat_col).cast(pl.Float64, strict=False)
     raw_lon = pl.col(lon_col).cast(pl.Float64, strict=False)
     snapped_lat = ((raw_lat / MERRA2_LAT_STEP).round(0) * MERRA2_LAT_STEP).round(4)
     snapped_lon = ((raw_lon / MERRA2_LON_STEP).round(0) * MERRA2_LON_STEP).round(4)
-    clean_lat = pl.when(snapped_lat == 0.0).then(0.0).otherwise(snapped_lat)
-    clean_lon = pl.when(snapped_lon == 0.0).then(0.0).otherwise(snapped_lon)
+    clean_lat = pl.when(snapped_lat == 0.0).then(0.0).otherwise(snapped_lat).cast(pl.Float64)
+    clean_lon = (
+        pl.when(snapped_lon >= 180.0)
+        .then(-180.0)
+        .when(snapped_lon == 0.0)
+        .then(0.0)
+        .otherwise(snapped_lon)
+        .cast(pl.Float64)
+    )
     return clean_lat, clean_lon
 
 
@@ -180,12 +187,12 @@ class SilverWeatherTransformer(SilverTransformerPort):
         silver_schema = arrow_schema_to_polars(SILVER_WEATHER_ARROW_SCHEMA)
         deduped_lf = (
             valid_lf.sort(
-                ["merra2_cell_key", "region_id", "obs_date", "processing_tier", "ingested_at_utc"],
+                ["merra2_cell_key", "shard_id", "obs_date", "processing_tier", "ingested_at_utc"],
                 descending=[False, False, False, False, True],
             )
             .filter(
                 pl.int_range(pl.len()).over(
-                    ["merra2_cell_key", "region_id", "obs_date", "processing_tier"]
+                    ["merra2_cell_key", "shard_id", "obs_date", "processing_tier"]
                 )
                 == 0
             )

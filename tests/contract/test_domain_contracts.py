@@ -27,12 +27,13 @@ from pyrosync.domain.contracts.validation import split_valid_and_quarantine
 from pyrosync.domain.exceptions import SchemaDriftError
 
 
-def test_all_19_dataset_arrow_schemas_convert_to_polars() -> None:
+def test_all_23_dataset_arrow_schemas_convert_to_polars() -> None:
     expected_datasets = {
         "bronze_firms_hotspots",
         "bronze_power_daily",
         "bronze_ornl_modis_subsets",
         "bronze_cmr_viirs_granules",
+        "bronze_compact_mask_cells",
         "bronze_appeears_rasters",
         "silver_firms_detections",
         "silver_observation_masks",
@@ -48,6 +49,9 @@ def test_all_19_dataset_arrow_schemas_convert_to_polars() -> None:
         "dim_weather",
         "dim_vegetation_land",
         "dim_fire_event",
+        "ml_grid_daily_features",
+        "ml_training_samples",
+        "ml_hotspot_forecasts",
     }
     assert set(DATASET_SCHEMAS) == expected_datasets
     for schema in DATASET_SCHEMAS.values():
@@ -92,13 +96,13 @@ def test_split_valid_and_quarantine_lazy_drift_and_coercion(
     monkeypatch.setattr(pl.LazyFrame, "collect", _forbid_collect)
 
     # 1. Missing required column raises SchemaDriftError
-    missing_lf = pl.LazyFrame({"region_id": ["cerrado_matopiba"]})
+    missing_lf = pl.LazyFrame({"shard_id": ["81817ffffffffff"]})
     with pytest.raises(SchemaDriftError, match="Missing required column"):
         split_valid_and_quarantine(missing_lf, {}, schema_model=BronzeFirmsContract)
 
     # 2. Incompatible dtype raises SchemaDriftError
     base_data = {
-        "region_id": ["cerrado_matopiba", "cerrado_matopiba", "cerrado_matopiba"],
+        "shard_id": ["81817ffffffffff", "81817ffffffffff", "81817ffffffffff"],
         "year": pl.Series([2025, 2025, 2025], dtype=pl.Int16),
         "month": pl.Series([9, 9, 9], dtype=pl.Int8),
         "latitude": ["-10.2", "bad_lat", "-11.0"],
@@ -187,6 +191,15 @@ def test_domain_layer_zero_outbound_dependencies(repo_root: Path) -> None:
         "pandas",
         "typer",
         "structlog",
+        "psycopg",
+        "xarray",
+        "zarr",
+        "fsspec",
+        "s3fs",
+        "pystac_client",
+        "planetary_computer",
+        "duckdb",
+        "pyhdf",
     }
     for py_file in domain_dir.rglob("*.py"):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -203,19 +216,53 @@ def test_domain_layer_zero_outbound_dependencies(repo_root: Path) -> None:
                 assert top not in forbidden_roots, f"{py_file} imports forbidden '{node.module}'"
 
 
+def test_src_zero_top_level_optional_dep_imports(repo_root: Path) -> None:
+    optional_roots = {
+        "xarray",
+        "zarr",
+        "fsspec",
+        "s3fs",
+        "pystac_client",
+        "planetary_computer",
+        "duckdb",
+        "pyhdf",
+    }
+    src_dir = repo_root / "src" / "pyrosync"
+    for py_file in src_dir.rglob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    top = alias.name.split(".")[0]
+                    assert top not in optional_roots, (
+                        f"{py_file} has top-level optional import '{alias.name}'"
+                    )
+            elif isinstance(stmt, ast.ImportFrom) and stmt.module:
+                top = stmt.module.split(".")[0]
+                assert top not in optional_roots, (
+                    f"{py_file} has top-level optional import '{stmt.module}'"
+                )
+
+
 def test_yaml_configs_load_with_approved_defaults(repo_root: Path) -> None:
     cfg_dir = repo_root / "configs"
     settings = yaml.safe_load((cfg_dir / "settings.yaml").read_text(encoding="utf-8"))
-    regions = yaml.safe_load((cfg_dir / "regions.yaml").read_text(encoding="utf-8"))
+    shards = yaml.safe_load((cfg_dir / "shards.yaml").read_text(encoding="utf-8"))
     sensors = yaml.safe_load((cfg_dir / "sensors.yaml").read_text(encoding="utf-8"))
     harmonization = yaml.safe_load((cfg_dir / "harmonization.yaml").read_text(encoding="utf-8"))
 
     assert settings["viirs_mask_mode"] == "gridded_1km"
-    region_ids = [r["region_id"] for r in regions["regions"]]
-    assert region_ids == ["cerrado_matopiba", "pantanal_basin", "california_sierra"]
-    for region in regions["regions"]:
-        ring = region["geojson_polygon"]["coordinates"][0]
-        assert ring[0] == ring[-1], f"Region {region['region_id']} GeoJSON ring is not closed"
+    assert shards["shard_resolution"] == 1
+    assert shards["grid_resolution"] == 6
+    assert list(shards["aoi_presets"].keys()) == [
+        "cerrado_matopiba",
+        "pantanal_basin",
+        "california_sierra",
+    ]
+    for preset_id, preset in shards["aoi_presets"].items():
+        if "geojson_polygon" in preset and preset["geojson_polygon"] is not None:
+            ring = preset["geojson_polygon"]["coordinates"][0]
+            assert ring[0] == ring[-1], f"Preset {preset_id} GeoJSON ring is not closed"
 
     sensor_codes = {s["sensor_code"] for s in sensors["sensors"]}
     assert sensor_codes == {

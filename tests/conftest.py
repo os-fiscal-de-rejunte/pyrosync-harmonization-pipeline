@@ -5,14 +5,15 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+import h3
 import h5py
 import numpy as np
 import pytest
 import rasterio
 from rasterio.transform import from_origin
 
-from pyrosync.domain.models.entities import RegionSpec
-from pyrosync.domain.models.value_objects import BoundingBox
+from pyrosync.domain.models.entities import SpatialShardSpec
+from pyrosync.domain.models.value_objects import GeoSpan
 from pyrosync.infrastructure.decoders.sinusoidal_proj import R_EARTH_M
 
 
@@ -20,6 +21,12 @@ from pyrosync.infrastructure.decoders.sinusoidal_proj import R_EARTH_M
 def repo_root() -> Path:
     """Returns the repository root directory."""
     return Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cwd_from_repo_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevents tests from reading a developer's live .env or touching workspace ./data."""
+    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture
@@ -39,43 +46,34 @@ def lakehouse_dirs(tmp_path: Path) -> dict[str, Path]:
 
 
 @pytest.fixture
-def cerrado_region() -> RegionSpec:
-    """Returns canonical Cerrado MATOPIBA RegionSpec matching configs/regions.yaml."""
-    return RegionSpec(
-        region_id="cerrado_matopiba",
-        display_name="Cerrado MATOPIBA",
-        bbox=BoundingBox(west=-48.5, south=-12.0, east=-42.5, north=-5.5),
-        h3_resolution=7,
-        sub_h3_resolution=8,
-        timezone_iana="America/Sao_Paulo",
-        fire_season_months=(7, 8, 9, 10),
-        geojson_polygon={
-            "type": "Polygon",
-            "coordinates": [
-                [
-                    [-48.5, -12.0],
-                    [-42.5, -12.0],
-                    [-42.5, -5.5],
-                    [-48.5, -5.5],
-                    [-48.5, -12.0],
-                ]
-            ],
-        },
+def cerrado_shard() -> SpatialShardSpec:
+    """Returns canonical Cerrado MATOPIBA SpatialShardSpec covering -48.5..-42.5, -12..-5.5."""
+    return SpatialShardSpec(
+        shard_id=h3.latlng_to_cell(-8.75, -45.5, 1),
+        shard_resolution=1,
+        center_lat=-8.75,
+        center_lon=-45.5,
+        span=GeoSpan(west=-48.5, south=-12.0, east=-42.5, north=-5.5),
+        neighbor_shard_ids=(),
+        intersecting_tile_ids=("h13v09", "h13v10"),
+        is_land_bearing=True,
+        is_polar_ice=False,
     )
 
 
 @pytest.fixture
-def california_region() -> RegionSpec:
-    """Returns canonical California Sierra RegionSpec without GeoJSON override."""
-    return RegionSpec(
-        region_id="california_sierra",
-        display_name="California Sierra Nevada",
-        bbox=BoundingBox(west=-122.0, south=36.0, east=-118.0, north=40.5),
-        h3_resolution=7,
-        sub_h3_resolution=8,
-        timezone_iana="America/Los_Angeles",
-        fire_season_months=(7, 8, 9, 10, 11),
-        geojson_polygon=None,
+def california_shard() -> SpatialShardSpec:
+    """Returns canonical California Sierra SpatialShardSpec covering -122..-118, 36..40.5."""
+    return SpatialShardSpec(
+        shard_id=h3.latlng_to_cell(38.25, -120.0, 1),
+        shard_resolution=1,
+        center_lat=38.25,
+        center_lon=-120.0,
+        span=GeoSpan(west=-122.0, south=36.0, east=-118.0, north=40.5),
+        neighbor_shard_ids=(),
+        intersecting_tile_ids=(),
+        is_land_bearing=True,
+        is_polar_ice=False,
     )
 
 

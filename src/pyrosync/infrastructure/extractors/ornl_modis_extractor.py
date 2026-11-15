@@ -11,7 +11,7 @@ import polars as pl
 import pyproj
 
 from pyrosync.domain.contracts.arrow_schemas import BRONZE_MASK_PIXELS_ARROW_SCHEMA
-from pyrosync.domain.models.entities import RegionSpec
+from pyrosync.domain.models.entities import SpatialShardSpec
 from pyrosync.domain.models.enums import ProcessingTier, SourceAPI
 from pyrosync.domain.models.value_objects import (
     BoundingBox,
@@ -31,7 +31,7 @@ _GEOD = pyproj.Geod(ellps="WGS84")
 
 
 def plan_ornl_geodesic_tiles(
-    region_id: str,
+    shard_id: str,
     bbox: BoundingBox,
     *,
     max_spacing_km: float = 170.0,
@@ -63,7 +63,7 @@ def plan_ornl_geodesic_tiles(
             c_lat, c_lon = sub_box.center
             tiles.append(
                 SpatialTile(
-                    tile_id=f"{region_id}_ornl_r{row_idx:02d}_c{col_idx:02d}",
+                    tile_id=f"{shard_id}_ornl_r{row_idx:02d}_c{col_idx:02d}",
                     bbox=sub_box,
                     center_lat=round(c_lat, 5),
                     center_lon=round(c_lon, 5),
@@ -98,7 +98,7 @@ class OrnlModisExtractor(DataExtractorPort):
 
     async def extract_partition(
         self,
-        region: RegionSpec,
+        shard: SpatialShardSpec,
         window: DateWindow,
         tile: SpatialTile | None,
         product: str,
@@ -106,11 +106,11 @@ class OrnlModisExtractor(DataExtractorPort):
         run_id: str,
     ) -> tuple[pl.LazyFrame, IngestionAudit]:
         center_lat, center_lon = (
-            (tile.center_lat, tile.center_lon) if tile is not None else region.bbox.center
+            (tile.center_lat, tile.center_lon) if tile is not None else shard.primary_bbox.center
         )
         tile_tag = tile.tile_id if tile is not None else "center"
         partition_key = (
-            f"region_id={region.region_id}/year={window.start.year}/month={window.start.month}"
+            f"shard_id={shard.shard_id}/year={window.start.year}/month={window.start.month}"
         )
 
         dates_resp = await self._http.get(
@@ -129,7 +129,7 @@ class OrnlModisExtractor(DataExtractorPort):
                     matching_modis_dates.append(modis_str)
 
         empty_audit = IngestionAudit(
-            ingestion_id=f"ornl-{region.region_id}-{product}-{tile_tag}-{run_id}",
+            ingestion_id=f"ornl-{shard.shard_id}-{product}-{tile_tag}-{run_id}",
             ingested_at_utc=datetime.now(UTC),
             source_api=SourceAPI.ORNL_MODIS,
             source_endpoint=f"/{product}/subset",
@@ -168,13 +168,13 @@ class OrnlModisExtractor(DataExtractorPort):
                 tokens=1.0,
             )
             rel_key = (
-                f"ornl/{region.region_id}/{product}/{tile_tag}/"
+                f"ornl/{shard.shard_id}/{product}/{tile_tag}/"
                 f"{batch[0]}_{batch[-1]}_b{batch_idx:03d}_{run_id}.json"
             )
             blob_uri, sha256 = self._raw_blob_store.put_bytes(rel_key, subset_resp.content)
             last_audit = IngestionAudit(
                 ingestion_id=(
-                    f"ornl-{region.region_id}-{product}-{tile_tag}-b{batch_idx:03d}-{run_id}"
+                    f"ornl-{shard.shard_id}-{product}-{tile_tag}-b{batch_idx:03d}-{run_id}"
                 ),
                 ingested_at_utc=datetime.now(UTC),
                 source_api=SourceAPI.ORNL_MODIS,
@@ -189,7 +189,7 @@ class OrnlModisExtractor(DataExtractorPort):
                 self._executor,
                 self._decoder.decode_payload,
                 subset_resp.content,
-                region,
+                shard,
                 product,
                 last_audit,
             )

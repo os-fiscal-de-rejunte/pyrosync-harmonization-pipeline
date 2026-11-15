@@ -10,6 +10,7 @@ from pyrosync.application.coordination.watermark_service import WatermarkService
 from pyrosync.application.dto import (
     CleanRequest,
     ExecutionPlan,
+    GoldBuildResult,
     HarmonizeRequest,
     IngestRequest,
     LayerExecutionSummary,
@@ -23,6 +24,7 @@ from pyrosync.application.use_cases import (
     BronzeIngestionUseCase,
     GoldDimensionBuilderUseCase,
     GoldHarmonizationUseCase,
+    GoldMLFeatureUseCase,
     SilverCleaningUseCase,
     SpBackfillReconcilerUseCase,
 )
@@ -33,8 +35,10 @@ __all__ = [
     "CleanRequest",
     "DispatchItemResult",
     "ExecutionPlan",
+    "GoldBuildResult",
     "GoldDimensionBuilderUseCase",
     "GoldHarmonizationUseCase",
+    "GoldMLFeatureUseCase",
     "HarmonizeRequest",
     "IngestRequest",
     "LayerExecutionSummary",

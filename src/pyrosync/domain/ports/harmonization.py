@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from datetime import date
 
 import polars as pl
+
+from pyrosync.domain.models.value_objects import GoldBuildResult
 
 
 class SpatialGridStrategyPort(ABC):
@@ -29,7 +32,7 @@ class FireEventClusteringStrategyPort(ABC):
         self,
         detections_lf: pl.LazyFrame,
         halo_lf: pl.LazyFrame,
-        region_id: str,
+        shard_id: str,
         year: int,
         month: int,
         prior_committed_events_lf: pl.LazyFrame | None = None,
@@ -61,11 +64,23 @@ class GoldMartBuilderPort(ABC):
     @abstractmethod
     def build_partition(
         self,
-        region_id: str,
+        shard_id: str,
         year: int,
         month: int,
         sp_cutoffs: dict[str, date],
         effective_cutoff_date: date,
         run_id: str,
-    ) -> tuple[int, int]:
+        *,
+        propagate_neighbors: bool = True,
+        neighbor_sp_cutoffs: Mapping[str, Mapping[str, date]] | None = None,
+    ) -> GoldBuildResult:
         """Builds Gold facts and dim_fire_event for a single partition."""
+
+    def reconcile_event_owners(
+        self,
+        owner_shards: Sequence[str],
+        years: Sequence[int],
+        run_id: str,
+    ) -> None:
+        """Refreshes dim_fire_event partitions for neighbor shards owning cross-shard events."""
+        return
