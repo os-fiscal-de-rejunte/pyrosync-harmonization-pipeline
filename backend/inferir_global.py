@@ -1,0 +1,60 @@
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+
+RAIZ = Path(__file__).resolve().parent.parent
+ARTEFATOS = RAIZ / "modelo_preditivo" / "modelo" / "artefatos" / "evolucao_grade"
+COLUNAS = [
+    "latitude",
+    "longitude",
+    "dia_seno",
+    "dia_cosseno",
+    "clima_T2M",
+    "clima_RH2M",
+    "clima_PRECTOTCORR",
+    "clima_WS10M",
+    "clima_GWETROOT",
+]
+
+
+def main():
+    dados = json.load(sys.stdin)
+    caminho = ARTEFATOS / "modelo_grade.joblib"
+    relatorio = json.loads((ARTEFATOS / "relatorio_grade.json").read_text(encoding="utf-8"))
+    artefato = joblib.load(caminho)
+    if artefato.get("versao") != 2 or artefato.get("sha256_dados") != relatorio.get("sha256_dados"):
+        raise ValueError("Modelo e relatório não correspondem.")
+    pacote = artefato["modos"]["somente_clima"]
+    if pacote["colunas"] != COLUNAS:
+        raise ValueError("As entradas do modelo mudaram.")
+    quadro = pd.DataFrame(dados, columns=COLUNAS, dtype=float)
+    if not np.isfinite(quadro.to_numpy()).all():
+        raise ValueError("Entradas climáticas incompletas.")
+    probabilidades = pacote["modelo"].predict_proba(quadro)[:, 1]
+    if pacote["calibrador"] is not None:
+        limitado = np.clip(probabilidades, 1e-6, 1 - 1e-6)
+        logito = np.log(limitado / (1 - limitado)).reshape(-1, 1)
+        probabilidades = pacote["calibrador"].predict_proba(logito)[:, 1]
+    if not np.isfinite(probabilidades).all() or ((probabilidades < 0) | (probabilidades > 1)).any():
+        raise ValueError("Resultado do modelo inválido.")
+    avaliacao = relatorio["modos"]["somente_clima"]["teste"]["espacial"]
+    print(
+        json.dumps(
+            {
+                "valores": probabilidades.tolist(),
+                "calibrado": pacote["calibrador"] is not None,
+                "avaliacao_espacial_no_piloto": {"roc_auc": avaliacao.get("roc_auc")},
+                "sha256_modelo": hashlib.sha256(caminho.read_bytes()).hexdigest(),
+            },
+            allow_nan=False,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

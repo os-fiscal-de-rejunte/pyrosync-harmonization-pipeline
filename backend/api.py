@@ -16,6 +16,7 @@ from shapely import Point
 from backend.banco import consulta
 from backend.calendario import consultar as consultar_calendario
 from backend.geografia import paises
+from backend.previsao_global import prever as prever_global
 
 RAIZ = Path(__file__).resolve().parent.parent
 with (RAIZ / "configs" / "regions.yaml").open(encoding="utf-8") as arquivo:
@@ -329,7 +330,17 @@ def calendario(
 
 
 @app.get("/api/previsao")
-def previsao():
+def previsao(
+    pais: str | None = Query(None, description="País para consulta experimental fora do piloto."),
+    regiao: str | None = Query(None, description="Estado, província ou região configurada."),
+    area: str | None = Query(None, description="Retângulo oeste,sul,leste,norte em graus."),
+    limite: int = Query(8, ge=1, le=8, description="Quantidade máxima de células por página."),
+    cursor: int = Query(
+        0, ge=0, le=1036800, description="Use proximo_cursor da resposta anterior."
+    ),
+):
+    if pais or regiao or area:
+        return prever_global(pais, area, regiao, limite, cursor, REGIOES_DETALHADAS)
     destino = os.environ.get("PYRO_MODEL_URL", "").rstrip("/")
     if not destino:
         raiz = Path(os.environ.get("PYRO_DATA_ROOT", "./storage")) / "modelo"

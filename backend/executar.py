@@ -15,6 +15,8 @@ from urllib.parse import quote, quote_plus
 import uvicorn
 from psycopg.conninfo import conninfo_to_dict
 
+from backend.modelo_trava import TRAVA_MODELO
+
 ROOT = Path(__file__).resolve().parent.parent
 STORAGE = Path(os.environ.get("PYRO_DATA_ROOT", ROOT / "storage")).resolve()
 LAKE = STORAGE / "lake"
@@ -88,12 +90,13 @@ def run_process(command, cwd, timeout):
 
 
 def update_model():
-    shutil.copytree(ROOT / "modelo_preditivo", MODEL, dirs_exist_ok=True)
-    python = os.environ.get("PYRO_MODEL_PYTHON", str(ROOT / ".model-venv" / "bin" / "python"))
-    update_status(modelo="atualizando")
-    ok = run_process([python, "-m", "modelo.atualizar_grade"], MODEL, 3600)
-    update_status(modelo="concluido" if ok else "falhou")
-    return ok
+    with TRAVA_MODELO:
+        shutil.copytree(ROOT / "modelo_preditivo", MODEL, dirs_exist_ok=True)
+        python = os.environ.get("PYRO_MODEL_PYTHON", str(ROOT / ".model-venv" / "bin" / "python"))
+        update_status(modelo="atualizando")
+        ok = run_process([python, "-m", "modelo.atualizar_grade"], MODEL, 3600)
+        update_status(modelo="concluido" if ok else "falhou")
+        return ok
 
 
 def run_region(region, start, end, sources, static=False):
