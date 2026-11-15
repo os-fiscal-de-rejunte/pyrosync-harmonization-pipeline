@@ -7,3 +7,14 @@ max_http_concurrency: 8
 decoder_workers: 4
 viirs_mask_mode: gridded_1km
 fail_fast: false
+cold_backend: local
+aws_region: us-east-1
+mask_source: mpc_stac
+weather_source: power_s3_zarr
+land_source: mpc_cog
+mod44b_source: appeears_annual
+hot_window_detections_days: 30
+hot_window_events_days: 90
+hot_window_grid_alerts_days: 7
+hot_window_forecasts_days: 7
+hot_forecast_min_prob: 0.15

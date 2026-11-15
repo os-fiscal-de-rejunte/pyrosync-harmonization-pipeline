@@ -9,6 +9,10 @@ sensors:
     cmr_gridded_short_name: null
     cmr_swath_short_name: null
     cmr_geo_short_name: null
+    cmr_version: "061"
+    composite_days: 8
+    mpc_stac_collection: modis-14A1-061
+    ornl_fallback_enabled: false
     nadir_res_m: 1000
     nadir_area_km2: 1.0
     orbital_altitude_km: 705.0
@@ -34,6 +38,10 @@ sensors:
     cmr_gridded_short_name: null
     cmr_swath_short_name: null
     cmr_geo_short_name: null
+    cmr_version: "061"
+    composite_days: 8
+    mpc_stac_collection: modis-14A1-061
+    ornl_fallback_enabled: false
     nadir_res_m: 1000
     nadir_area_km2: 1.0
     orbital_altitude_km: 705.0
@@ -59,6 +67,10 @@ sensors:
     cmr_gridded_short_name: VNP14A1
     cmr_swath_short_name: VNP14IMG
     cmr_geo_short_name: VNP03IMG
+    cmr_version: "002"
+    composite_days: 1
+    mpc_stac_collection: null
+    ornl_fallback_enabled: false
     nadir_res_m: 375
     nadir_area_km2: 0.140625
     orbital_altitude_km: 824.0
@@ -80,6 +92,10 @@ sensors:
     cmr_gridded_short_name: VJ114A1
     cmr_swath_short_name: VJ114IMG
     cmr_geo_short_name: VJ103IMG
+    cmr_version: "002"
+    composite_days: 1
+    mpc_stac_collection: null
+    ornl_fallback_enabled: false
     nadir_res_m: 375
     nadir_area_km2: 0.140625
     orbital_altitude_km: 824.0
@@ -101,6 +117,10 @@ sensors:
     cmr_gridded_short_name: VJ214A1
     cmr_swath_short_name: VJ214IMG
     cmr_geo_short_name: VJ203IMG
+    cmr_version: "002"
+    composite_days: 1
+    mpc_stac_collection: null
+    ornl_fallback_enabled: false
     nadir_res_m: 375
     nadir_area_km2: 0.140625
     orbital_altitude_km: 824.0

@@ -187,6 +187,15 @@ def test_domain_layer_zero_outbound_dependencies(repo_root: Path) -> None:
         "pandas",
         "typer",
         "structlog",
+        "psycopg",
+        "xarray",
+        "zarr",
+        "fsspec",
+        "s3fs",
+        "pystac_client",
+        "planetary_computer",
+        "duckdb",
+        "pyhdf",
     }
     for py_file in domain_dir.rglob("*.py"):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -201,6 +210,34 @@ def test_domain_layer_zero_outbound_dependencies(repo_root: Path) -> None:
                 assert not node.module.startswith("pyrosync.cli"), py_file
                 top = node.module.split(".")[0]
                 assert top not in forbidden_roots, f"{py_file} imports forbidden '{node.module}'"
+
+
+def test_src_zero_top_level_optional_dep_imports(repo_root: Path) -> None:
+    optional_roots = {
+        "xarray",
+        "zarr",
+        "fsspec",
+        "s3fs",
+        "pystac_client",
+        "planetary_computer",
+        "duckdb",
+        "pyhdf",
+    }
+    src_dir = repo_root / "src" / "pyrosync"
+    for py_file in src_dir.rglob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    top = alias.name.split(".")[0]
+                    assert top not in optional_roots, (
+                        f"{py_file} has top-level optional import '{alias.name}'"
+                    )
+            elif isinstance(stmt, ast.ImportFrom) and stmt.module:
+                top = stmt.module.split(".")[0]
+                assert top not in optional_roots, (
+                    f"{py_file} has top-level optional import '{stmt.module}'"
+                )
 
 
 def test_yaml_configs_load_with_approved_defaults(repo_root: Path) -> None:

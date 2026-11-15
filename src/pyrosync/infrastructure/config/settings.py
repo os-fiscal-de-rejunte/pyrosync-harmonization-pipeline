@@ -50,6 +50,35 @@ class PyroSyncSettings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("DATABASE_URL", "PYROSYNC_DATABASE_URL"),
     )
+    cold_store_uri: str | None = Field(default=None, alias="PYROSYNC_COLD_STORE_URI")
+    s3_endpoint_url: str | None = Field(default=None, alias="PYROSYNC_S3_ENDPOINT_URL")
+    aws_region: str = Field(default="us-east-1", alias="PYROSYNC_AWS_REGION")
+    cold_backend: Literal["local", "s3"] = Field(default="local", alias="PYROSYNC_COLD_BACKEND")
+    mask_source: Literal["mpc_stac", "cmr_hdf4"] = Field(
+        default="mpc_stac", alias="PYROSYNC_MASK_SOURCE"
+    )
+    weather_source: Literal["power_s3_zarr", "gesdisc_merra2", "power_rest"] = Field(
+        default="power_s3_zarr", alias="PYROSYNC_WEATHER_SOURCE"
+    )
+    land_source: Literal["mpc_cog", "cmr_sinusoidal", "appeears"] = Field(
+        default="mpc_cog", alias="PYROSYNC_LAND_SOURCE"
+    )
+    mod44b_source: Literal["appeears_annual", "cmr_hdf4"] = Field(
+        default="appeears_annual", alias="PYROSYNC_MOD44B_SOURCE"
+    )
+    hot_window_detections_days: int = Field(
+        default=30, ge=1, alias="PYROSYNC_HOT_WINDOW_DETECTIONS_DAYS"
+    )
+    hot_window_events_days: int = Field(default=90, ge=1, alias="PYROSYNC_HOT_WINDOW_EVENTS_DAYS")
+    hot_window_grid_alerts_days: int = Field(
+        default=7, ge=1, alias="PYROSYNC_HOT_WINDOW_GRID_ALERTS_DAYS"
+    )
+    hot_window_forecasts_days: int = Field(
+        default=7, ge=1, alias="PYROSYNC_HOT_WINDOW_FORECASTS_DAYS"
+    )
+    hot_forecast_min_prob: float = Field(
+        default=0.15, ge=0.0, le=1.0, alias="PYROSYNC_HOT_FORECAST_MIN_PROB"
+    )
 
     @classmethod
     def settings_customise_sources(

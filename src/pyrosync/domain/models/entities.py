@@ -40,6 +40,10 @@ class SensorSpec:
     cmr_gridded_short_name: str | None = None
     cmr_swath_short_name: str | None = None
     cmr_geo_short_name: str | None = None
+    cmr_version: str | None = None
+    composite_days: int = 1
+    mpc_stac_collection: str | None = None
+    ornl_fallback_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +55,18 @@ class RegionSpec:
     bbox: BoundingBox
     h3_resolution: int
     sub_h3_resolution: int
+    timezone_iana: str
+    fire_season_months: tuple[int, ...]
+    geojson_polygon: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AoiPresetSpec:
+    """Virtual named AOI query preset mapped dynamically to covering shards."""
+
+    preset_id: str
+    display_name: str
+    bbox: BoundingBox
     timezone_iana: str
     fire_season_months: tuple[int, ...]
     geojson_polygon: dict[str, Any] | None = None

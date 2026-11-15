@@ -29,6 +29,18 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+planetary = [
+    "xarray>=2025.1",
+    "zarr>=3.0",
+    "fsspec>=2025.2",
+    "s3fs>=2025.2",
+    "pystac-client>=0.8",
+    "planetary-computer>=1.0",
+    "duckdb>=1.2",
+]
+hdf4 = [
+    "pyhdf>=0.11",
+]
 dev = [
     "ruff>=0.8",
     "pytest>=8",
@@ -81,5 +93,13 @@ module = [
     "scipy.*",
     "sklearn.*",
     "shapely.*",
+    "xarray.*",
+    "zarr.*",
+    "fsspec.*",
+    "s3fs.*",
+    "pystac_client.*",
+    "planetary_computer.*",
+    "duckdb.*",
+    "pyhdf.*",
 ]
 ignore_missing_imports = true

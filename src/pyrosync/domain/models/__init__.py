@@ -1,6 +1,7 @@
 """Domain models package."""
 
 from pyrosync.domain.models.entities import (
+    AoiPresetSpec,
     GlobalWorkUnit,
     GranuleRef,
     PartitionWatermark,
@@ -34,6 +35,7 @@ from pyrosync.domain.models.value_objects import (
 )
 
 __all__ = [
+    "AoiPresetSpec",
     "BoundingBox",
     "BronzeBatchManifest",
     "DateWindow",

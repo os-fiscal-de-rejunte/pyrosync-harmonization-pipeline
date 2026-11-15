@@ -2,6 +2,7 @@ sp_safety_lag_days: 2
 nrt_safety_lag_hours: 6
 merra2_reanalysis_lag_days: 3
 spatial_strategy: st_dbscan
+grid_resolution: 6
 clear_land_threshold: 0.50
 min_ipw_clear_fraction: 0.10
 modis_equiv_mdl_mw: 7.5
@@ -19,3 +20,18 @@ frp_calibration:
     alpha: 1.12
     beta: 0.96
     gamma: 0.0
+ml_features:
+  rolling_windows_days: [7, 14, 30]
+  dry_streak_lookback_days: 180
+  neighbor_k_rings: [1, 2]
+  vi_composite_shift_days: 16
+  negative_sample_rate_valid_zero: 0.02
+  sp_train_only: true
+  feature_spec_version: v1.0
+storage_tiering:
+  cold_backend: local
+  hot_window_detections_days: 30
+  hot_window_events_days: 90
+  hot_window_grid_alerts_days: 7
+  hot_window_forecasts_days: 7
+  hot_forecast_min_prob: 0.15
