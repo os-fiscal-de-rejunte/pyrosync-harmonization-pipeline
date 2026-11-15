@@ -30,12 +30,15 @@ def reconcile_sp_and_nrt_lazy(
             .otherwise(cutoff_expr)
         )
 
+    schema = detections_lf.collect_schema()
+    over_cols = (
+        ["shard_id", "sensor_family", "acq_date"]
+        if "shard_id" in schema
+        else ["sensor_family", "acq_date"]
+    )
     with_bounds = detections_lf.with_columns(
         cutoff_expr.alias("_sp_cutoff"),
-        (pl.col("processing_tier") == "SP")
-        .any()
-        .over(["sensor_family", "acq_date"])
-        .alias("_has_sp_day"),
+        (pl.col("processing_tier") == "SP").any().over(over_cols).alias("_has_sp_day"),
         pl.when(pl.col("processing_tier") == "SP")
         .then(pl.lit(1, dtype=pl.UInt8))
         .otherwise(pl.lit(2, dtype=pl.UInt8))

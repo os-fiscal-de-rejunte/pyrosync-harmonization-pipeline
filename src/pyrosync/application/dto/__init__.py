@@ -13,6 +13,7 @@ from pyrosync.application.dto.requests import (
     RunPipelineRequest,
 )
 from pyrosync.application.dto.results import (
+    GoldBuildResult,
     LayerExecutionSummary,
     PartitionCommitResult,
     PipelineRunReport,
@@ -22,6 +23,7 @@ __all__ = [
     "CleanRequest",
     "ExecutionPlan",
     "GlobalExecutionPlan",
+    "GoldBuildResult",
     "HarmonizeRequest",
     "IngestRequest",
     "LayerExecutionSummary",

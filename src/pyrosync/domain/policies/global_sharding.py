@@ -42,8 +42,15 @@ def resolve_shard_id_expr(lat_col: str, lon_col: str, shard_res: int = 1) -> pl.
     return cast(pl.Expr, plh3.latlng_to_cell(lat_expr, lon_expr, shard_res, return_dtype=pl.Utf8))
 
 
+def is_valid_h3_shard(shard_id: str) -> bool:
+    """Returns True when shard_id is a valid H3 cell index rather than a legacy label."""
+    return bool(h3.is_valid_cell(shard_id))
+
+
 def shard_halo_ids(shard_id: str, k: int = 1) -> tuple[str, ...]:
     """Returns k-ring halo shard IDs including the center shard (pentagon-safe)."""
+    if not h3.is_valid_cell(shard_id):
+        return (shard_id,)
     return tuple(str(cell) for cell in h3.grid_disk(shard_id, k))
 
 
@@ -51,6 +58,24 @@ def shard_owner_for_cell(cell_sk: int, shard_res: int = 1) -> str:
     """Resolves the canonical parent shard ID string owning an H3 cell surrogate key."""
     cell_hex = h3.int_to_str(cell_sk)
     return str(h3.cell_to_parent(cell_hex, shard_res))
+
+
+def shard_owner_expr(
+    cell_sk_col: str = "h3_cell_sk",
+    *,
+    shard_res: int = 1,
+    fallback_col: str | None = None,
+) -> pl.Expr:
+    """Vectorized Polars expression resolving canonical Res-1 H3 parent shard IDs."""
+    valid_sk = (
+        pl.when(pl.col(cell_sk_col).is_not_null() & (pl.col(cell_sk_col) != 0))
+        .then(pl.col(cell_sk_col).cast(pl.UInt64))
+        .otherwise(None)
+    )
+    owner = cast(pl.Expr, plh3.cell_to_parent(plh3.int_to_str(valid_sk), shard_res)).cast(pl.Utf8)
+    if fallback_col is not None:
+        return pl.coalesce([owner, pl.col(fallback_col).cast(pl.Utf8)])
+    return owner
 
 
 def boundary_geo_span_from_h3(shard_id: str) -> GeoSpan:

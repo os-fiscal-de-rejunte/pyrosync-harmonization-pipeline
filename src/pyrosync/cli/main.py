@@ -320,7 +320,7 @@ def harmonize(
                 )
             for year, month, _ in month_scopes:
                 container.gold_dimensions.build_partition_dimensions(sid, year, month, run_id)
-                det_rows, grid_rows = container.gold_harmonization.build_partition(
+                gold_res = container.gold_harmonization.build_partition(
                     shard_id=sid,
                     year=year,
                     month=month,
@@ -328,12 +328,22 @@ def harmonize(
                     effective_cutoff_date=cutoff,
                     run_id=run_id,
                 )
+                if gold_res.touched_owner_shards:
+                    container.gold_harmonization.reconcile_event_owners(
+                        gold_res.touched_owner_shards,
+                        gold_res.affected_years or (year,),
+                        run_id,
+                    )
                 part_key = f"shard_id={sid}/year={year}/month={month}"
-                commits.append(PartitionCommitResult("fact_fire_detections", part_key, det_rows))
                 commits.append(
-                    PartitionCommitResult("fact_grid_daily_fire_state", part_key, grid_rows)
+                    PartitionCommitResult("fact_fire_detections", part_key, gold_res.det_rows)
                 )
-                total_rows += det_rows + grid_rows
+                commits.append(
+                    PartitionCommitResult(
+                        "fact_grid_daily_fire_state", part_key, gold_res.grid_rows
+                    )
+                )
+                total_rows += gold_res.det_rows + gold_res.grid_rows
                 units += 1
 
         _render_layer_summary(

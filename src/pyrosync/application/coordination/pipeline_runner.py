@@ -114,41 +114,78 @@ class PipelineRunner:
         gold_t0 = time.perf_counter()
         sp_cutoffs_by_family, _ = await self._watermarks.resolve_sp_cutoffs(self._sensors)
         sp_cutoffs_str = {fam.value: dt for fam, dt in sp_cutoffs_by_family.items()}
+        all_families = sorted({s.sensor_family for s in self._sensors}, key=lambda f: f.value)
+        external_shards = [sid for sid in self._shards_by_id if sid not in target_shard_ids]
+        shard_cutoffs_map = self._watermarks.finalized_cutoffs_for_shards(
+            external_shards, all_families
+        )
+        for tid in target_shard_ids:
+            shard_cutoffs_map[tid] = sp_cutoffs_str
         effective_cutoff = request.effective_cutoff_date or request.end_date
 
         gold_commits: list[PartitionCommitResult] = []
         gold_total_rows = 0
         gold_units = 0
         month_scopes = iter_month_windows(request.start_date, request.end_date)
+        built_dims: set[tuple[str, int, int]] = set()
+        dirty_neighbors: set[tuple[str, int, int]] = set()
+        owner_refresh: dict[str, set[int]] = {}
+
+        def _record_gold_commits(sid: str, yr: int, mo: int, det_r: int, grid_r: int) -> None:
+            nonlocal gold_total_rows
+            part_key = f"shard_id={sid}/year={yr}/month={mo}"
+            gold_commits.append(
+                PartitionCommitResult("fact_fire_detections", part_key, rows_written=det_r)
+            )
+            gold_commits.append(
+                PartitionCommitResult("fact_grid_daily_fire_state", part_key, rows_written=grid_r)
+            )
+            gold_total_rows += det_r + grid_r
 
         for shard_id in target_shard_ids:
             for year, month, _ in month_scopes:
                 self._gold_dims.build_partition_dimensions(shard_id, year, month, run_id)
-                det_rows, grid_rows = self._gold_harm.build_partition(
+                built_dims.add((shard_id, year, month))
+                gold_res = self._gold_harm.build_partition(
                     shard_id=shard_id,
                     year=year,
                     month=month,
                     sp_cutoffs=sp_cutoffs_str,
                     effective_cutoff_date=effective_cutoff,
                     run_id=run_id,
+                    propagate_neighbors=True,
+                    neighbor_sp_cutoffs=shard_cutoffs_map,
                 )
-                part_key = f"shard_id={shard_id}/year={year}/month={month}"
-                gold_commits.append(
-                    PartitionCommitResult(
-                        dataset_name="fact_fire_detections",
-                        partition_key=part_key,
-                        rows_written=det_rows,
-                    )
-                )
-                gold_commits.append(
-                    PartitionCommitResult(
-                        dataset_name="fact_grid_daily_fire_state",
-                        partition_key=part_key,
-                        rows_written=grid_rows,
-                    )
-                )
-                gold_total_rows += det_rows + grid_rows
+                for nb_id in gold_res.dirty_neighbor_shards:
+                    if nb_id in self._shards_by_id:
+                        dirty_neighbors.add((nb_id, year, month))
+                for own_id in gold_res.touched_owner_shards:
+                    if own_id in self._shards_by_id:
+                        owner_refresh.setdefault(own_id, set()).update(gold_res.affected_years)
+                _record_gold_commits(shard_id, year, month, gold_res.det_rows, gold_res.grid_rows)
                 gold_units += 1
+
+        for nb_id, year, month in sorted(dirty_neighbors):
+            if (nb_id, year, month) not in built_dims:
+                self._gold_dims.build_partition_dimensions(nb_id, year, month, run_id)
+                built_dims.add((nb_id, year, month))
+            nb_res = self._gold_harm.build_partition(
+                shard_id=nb_id,
+                year=year,
+                month=month,
+                sp_cutoffs=shard_cutoffs_map.get(nb_id, sp_cutoffs_str),
+                effective_cutoff_date=effective_cutoff,
+                run_id=run_id,
+                propagate_neighbors=False,
+                neighbor_sp_cutoffs=shard_cutoffs_map,
+            )
+            for own_id in nb_res.touched_owner_shards:
+                if own_id in self._shards_by_id:
+                    owner_refresh.setdefault(own_id, set()).update(nb_res.affected_years)
+            _record_gold_commits(nb_id, year, month, nb_res.det_rows, nb_res.grid_rows)
+
+        for own_id, yrs in sorted(owner_refresh.items()):
+            self._gold_harm.reconcile_event_owners([own_id], sorted(yrs), run_id)
 
         gold_elapsed = time.perf_counter() - gold_t0
         self._metrics.increment("gold.rows_written", value=float(gold_total_rows))

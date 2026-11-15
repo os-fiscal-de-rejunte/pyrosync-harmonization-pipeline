@@ -62,6 +62,25 @@ class WatermarkService:
 
         return cutoffs_by_family, max_sp_by_product
 
+    def finalized_cutoffs_for_shards(
+        self,
+        shard_ids: Sequence[str],
+        families: Sequence[SensorFamily],
+    ) -> dict[str, dict[str, date]]:
+        """Returns currently committed SQLite SP watermark cutoffs keyed by shard_id."""
+        result: dict[str, dict[str, date]] = {}
+        for sid in shard_ids:
+            fam_map: dict[str, date] = {}
+            for fam in families:
+                wm = self._checkpoints.get_watermark(fam, sid)
+                fam_map[fam.value] = (
+                    wm.sp_finalized_watermark
+                    if wm is not None and wm.sp_finalized_watermark is not None
+                    else date(1970, 1, 1)
+                )
+            result[sid] = fam_map
+        return result
+
     def split_window_by_tier(
         self,
         window: DateWindow,

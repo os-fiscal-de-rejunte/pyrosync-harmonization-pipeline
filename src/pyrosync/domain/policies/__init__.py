@@ -8,9 +8,11 @@ from pyrosync.domain.policies.frp_calibration import (
 )
 from pyrosync.domain.policies.global_sharding import (
     boundary_geo_span_from_h3,
+    is_valid_h3_shard,
     preset_covering_shard_ids,
     resolve_shard_id_expr,
     shard_halo_ids,
+    shard_owner_expr,
     shard_owner_for_cell,
     shards_from_aoi_presets,
 )
@@ -77,6 +79,7 @@ __all__ = [
     "frp_density_expr",
     "geojson_or_bbox_to_h3_poly",
     "is_sp_finalized_expr",
+    "is_valid_h3_shard",
     "local_solar_hour_expr",
     "modis_qa_is_valid_expr",
     "modis_qa_is_water_expr",
@@ -85,6 +88,7 @@ __all__ = [
     "reconcile_sp_and_nrt_lazy",
     "resolve_shard_id_expr",
     "shard_halo_ids",
+    "shard_owner_expr",
     "shard_owner_for_cell",
     "shard_to_h3_poly",
     "shards_from_aoi_presets",

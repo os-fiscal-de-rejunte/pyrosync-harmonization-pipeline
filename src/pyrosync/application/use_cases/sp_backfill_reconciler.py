@@ -81,8 +81,38 @@ class SpBackfillReconcilerUseCase:
         units_succeeded = 0
         units_failed = 0
         units_skipped = 0
+        built_dims: set[tuple[str, int, int]] = set()
+        dirty_neighbors: dict[tuple[str, int, int], date] = {}
+        owner_refresh: dict[str, set[int]] = {}
 
         families = sorted({s.sensor_family for s in self._sensors}, key=lambda f: f.value)
+        shard_cutoffs_map = self._watermarks.finalized_cutoffs_for_shards(
+            list(self._shards_by_id), families
+        )
+
+        def _record_gold_commits(
+            sid: str, yr: int, mo: int, det_r: int, grid_r: int, finalized: bool
+        ) -> None:
+            nonlocal total_rows
+            part_key = f"shard_id={sid}/year={yr}/month={mo}"
+            commits.append(
+                PartitionCommitResult(
+                    dataset_name="fact_fire_detections",
+                    partition_key=part_key,
+                    rows_written=det_r,
+                    is_sp_finalized=finalized,
+                )
+            )
+            commits.append(
+                PartitionCommitResult(
+                    dataset_name="fact_grid_daily_fire_state",
+                    partition_key=part_key,
+                    rows_written=grid_r,
+                    is_sp_finalized=finalized,
+                )
+            )
+            total_rows += det_r + grid_r
+
         pending_by_shard: list[tuple[str, dict[SensorFamily, tuple[date, date]]]] = []
         for shard_id in target_shards:
             pending_windows: dict[SensorFamily, tuple[date, date]] = {}
@@ -178,14 +208,35 @@ class SpBackfillReconcilerUseCase:
                 errors.extend(silver_summary.errors)
                 continue
 
+            shard_cutoffs_map[shard_id] = sp_cutoffs_str
             all_sp_cutoff = (
                 min(sp_cutoffs_by_family.values()) if sp_cutoffs_by_family else date(1970, 1, 1)
             )
             for year, month, _m_win in month_windows:
                 self._gold_dims.build_partition_dimensions(shard_id, year, month, run_id)
-                det_rows, grid_rows = self._gold_harm.build_partition(
-                    shard_id, year, month, sp_cutoffs_str, effective_cutoff, run_id
+                built_dims.add((shard_id, year, month))
+                gold_res = self._gold_harm.build_partition(
+                    shard_id,
+                    year,
+                    month,
+                    sp_cutoffs_str,
+                    effective_cutoff,
+                    run_id,
+                    propagate_neighbors=True,
+                    neighbor_sp_cutoffs=shard_cutoffs_map,
                 )
+                for nb_id in gold_res.dirty_neighbor_shards:
+                    if nb_id in self._shards_by_id:
+                        key = (nb_id, year, month)
+                        prev_cut = dirty_neighbors.get(key)
+                        dirty_neighbors[key] = (
+                            effective_cutoff
+                            if prev_cut is None
+                            else max(prev_cut, effective_cutoff)
+                        )
+                for own_id in gold_res.touched_owner_shards:
+                    if own_id in self._shards_by_id:
+                        owner_refresh.setdefault(own_id, set()).update(gold_res.affected_years)
                 _, last_dom = calendar.monthrange(year, month)
                 month_finalized = date(year, month, last_dom) <= all_sp_cutoff
                 scope = ShardScope(shard_id=shard_id, year=year, month=month)
@@ -194,27 +245,17 @@ class SpBackfillReconcilerUseCase:
                     dataset_name="fact_fire_detections",
                     scope=scope,
                     manifest_hash=f"sp-reconcile-{run_id}",
-                    row_count=det_rows,
+                    row_count=gold_res.det_rows,
                     is_sp_finalized=month_finalized,
                 )
-                part_key = f"shard_id={shard_id}/year={year}/month={month}"
-                commits.append(
-                    PartitionCommitResult(
-                        dataset_name="fact_fire_detections",
-                        partition_key=part_key,
-                        rows_written=det_rows,
-                        is_sp_finalized=month_finalized,
-                    )
+                _record_gold_commits(
+                    shard_id,
+                    year,
+                    month,
+                    gold_res.det_rows,
+                    gold_res.grid_rows,
+                    month_finalized,
                 )
-                commits.append(
-                    PartitionCommitResult(
-                        dataset_name="fact_grid_daily_fire_state",
-                        partition_key=part_key,
-                        rows_written=grid_rows,
-                        is_sp_finalized=month_finalized,
-                    )
-                )
-                total_rows += det_rows + grid_rows
                 units_succeeded += 1
 
             for fam, (_, fam_end) in pending_windows.items():
@@ -224,6 +265,43 @@ class SpBackfillReconcilerUseCase:
                     sp_finalized=fam_end,
                     availability_max_sp=max_avail,
                 )
+
+        for (nb_id, year, month), trig_cutoff in sorted(dirty_neighbors.items()):
+            if request.as_of_date is not None:
+                nb_cutoff = request.as_of_date
+            else:
+                nb_nrt = [
+                    wm.nrt_watermark
+                    for fam in families
+                    if (wm := self._checkpoints.get_watermark(fam, nb_id)) is not None
+                    and wm.nrt_watermark is not None
+                ]
+                nb_silver = self._silver.max_partition_date(nb_id, year, month)
+                nb_cutoff = max([trig_cutoff, *nb_nrt, *([nb_silver] if nb_silver else [])])
+            if (nb_id, year, month) not in built_dims:
+                self._gold_dims.build_partition_dimensions(nb_id, year, month, run_id)
+                built_dims.add((nb_id, year, month))
+            nb_res = self._gold_harm.build_partition(
+                nb_id,
+                year,
+                month,
+                shard_cutoffs_map.get(nb_id, sp_cutoffs_str),
+                nb_cutoff,
+                run_id,
+                propagate_neighbors=False,
+                neighbor_sp_cutoffs=shard_cutoffs_map,
+            )
+            for own_id in nb_res.touched_owner_shards:
+                if own_id in self._shards_by_id:
+                    owner_refresh.setdefault(own_id, set()).update(nb_res.affected_years)
+            _, last_dom = calendar.monthrange(year, month)
+            nb_finalized = date(year, month, last_dom) <= all_sp_cutoff
+            _record_gold_commits(
+                nb_id, year, month, nb_res.det_rows, nb_res.grid_rows, nb_finalized
+            )
+
+        for own_id, yrs in sorted(owner_refresh.items()):
+            self._gold_harm.reconcile_event_owners([own_id], sorted(yrs), run_id)
 
         elapsed = time.perf_counter() - t0
         self._metrics.increment("sp_reconcile.rows_written", value=float(total_rows))

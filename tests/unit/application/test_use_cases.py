@@ -1399,14 +1399,14 @@ async def test_reconciler_failure_does_not_advance_sp_watermark_and_runner_handl
         assert wm_ok is not None and wm_ok.sp_finalized_watermark == date(2025, 9, 2)
 
         # Cutoff before NRT detections excludes 2025-09-03..05 from Gold facts
-        det_rows, _ = gold_harm.build_partition(
+        det_rows = gold_harm.build_partition(
             shard.shard_id,
             2025,
             9,
             {"MODIS": date(2025, 9, 2), "VIIRS": date(2025, 9, 2)},
             date(2025, 9, 2),
             "cutoff-check",
-        )
+        ).det_rows
         gold_det_dates = (
             gold_repo.scan(
                 "fact_fire_detections",

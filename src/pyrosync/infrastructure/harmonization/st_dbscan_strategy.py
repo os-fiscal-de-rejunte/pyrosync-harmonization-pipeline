@@ -11,6 +11,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from pyrosync.domain.contracts.gold_contracts import SENTINEL_STR_KEY
+from pyrosync.domain.policies.global_sharding import is_valid_h3_shard, shard_owner_expr
 from pyrosync.domain.ports.harmonization import FireEventClusteringStrategyPort
 
 _R_EARTH_M = 6_371_007.181
@@ -24,10 +25,12 @@ class STDBSCANEventStrategy(FireEventClusteringStrategyPort):
         eps_spatial_m: float = 1500.0,
         eps_temporal_hours: float = 24.0,
         min_samples: int = 2,
+        shard_res: int = 1,
     ) -> None:
         self._eps_spatial_m = eps_spatial_m
         self._eps_temporal_hours = eps_temporal_hours
         self._min_samples = min_samples
+        self._shard_res = shard_res
 
     def cluster_events(
         self,
@@ -68,6 +71,17 @@ class STDBSCANEventStrategy(FireEventClusteringStrategyPort):
         else:
             halo_enriched = halo_lf.with_columns(pl.lit(None, dtype=pl.Utf8).alias("_prior_key"))
 
+        h3_sk_expr = (
+            pl.col("h3_cell_sk").cast(pl.UInt64).alias("_h3_cell_sk")
+            if "h3_cell_sk" in halo_schema
+            else pl.lit(0, dtype=pl.UInt64).alias("_h3_cell_sk")
+        )
+        row_shard_expr = (
+            pl.col("shard_id").cast(pl.Utf8).alias("_row_shard_id")
+            if "shard_id" in halo_schema
+            else pl.lit(shard_id, dtype=pl.Utf8).alias("_row_shard_id")
+        )
+
         halo_df = (
             halo_enriched.select(
                 [
@@ -75,6 +89,8 @@ class STDBSCANEventStrategy(FireEventClusteringStrategyPort):
                     pl.col("acq_datetime_utc"),
                     pl.col("latitude").cast(pl.Float64),
                     pl.col("longitude").cast(pl.Float64),
+                    h3_sk_expr,
+                    row_shard_expr,
                     pl.col("_prior_key"),
                 ]
             )
@@ -135,6 +151,16 @@ class STDBSCANEventStrategy(FireEventClusteringStrategyPort):
         is_noise = comp_sizes[labels] < self._min_samples
         comp_id_arr = np.where(is_noise, -1, labels)
 
+        origin_shard_expr = (
+            shard_owner_expr(
+                "_origin_h3_sk",
+                shard_res=self._shard_res,
+                fallback_col="_origin_row_shard",
+            )
+            if is_valid_h3_shard(shard_id)
+            else pl.col("_origin_row_shard")
+        )
+
         labeled_lf = (
             halo_df.with_columns(pl.Series("_comp_id", comp_id_arr))
             .lazy()
@@ -145,20 +171,41 @@ class STDBSCANEventStrategy(FireEventClusteringStrategyPort):
                 .first()
                 .over("_comp_id")
                 .alias("_inherited_key"),
+                pl.col("_h3_cell_sk")
+                .sort_by(["acq_datetime_utc", "_det_id"])
+                .first()
+                .over("_comp_id")
+                .alias("_origin_h3_sk"),
+                pl.col("_row_shard_id")
+                .sort_by(["acq_datetime_utc", "_det_id"])
+                .first()
+                .over("_comp_id")
+                .alias("_origin_row_shard"),
                 pl.col("acq_datetime_utc")
-                .min()
+                .sort_by(["acq_datetime_utc", "_det_id"])
+                .first()
                 .over("_comp_id")
                 .dt.strftime("%Y%m%d")
                 .alias("_min_d"),
-                pl.col("_det_id").min().over("_comp_id").alias("_min_nk"),
+                pl.col("_det_id")
+                .sort_by(["acq_datetime_utc", "_det_id"])
+                .first()
+                .over("_comp_id")
+                .alias("_min_nk"),
             )
+            .with_columns(origin_shard_expr.alias("_origin_shard"))
             .with_columns(
                 pl.when(pl.col("_comp_id") < 0)
                 .then(pl.lit(SENTINEL_STR_KEY, dtype=pl.Utf8))
                 .when(pl.col("_inherited_key").is_not_null())
                 .then(pl.col("_inherited_key"))
                 .otherwise(
-                    pl.format("{}_{}_{}", pl.lit(shard_id), pl.col("_min_d"), pl.col("_min_nk"))
+                    pl.format(
+                        "{}_{}_{}",
+                        pl.col("_origin_shard"),
+                        pl.col("_min_d"),
+                        pl.col("_min_nk"),
+                    )
                 )
                 .cast(pl.Utf8)
                 .alias("fire_event_key")

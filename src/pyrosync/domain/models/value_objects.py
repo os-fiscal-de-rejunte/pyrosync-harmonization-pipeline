@@ -166,3 +166,15 @@ class ShardScope:
             raise ValueError("shard_id must be non-empty")
         if not 1 <= self.month <= 12:
             raise ValueError(f"Invalid month: {self.month}")
+
+
+@dataclass(frozen=True, slots=True)
+class GoldBuildResult:
+    """Outcome of building a Gold partition, tracking cross-shard reconciliation."""
+
+    det_rows: int
+    grid_rows: int
+    dirty_neighbor_shards: tuple[str, ...] = ()
+    migrated_out_keys: tuple[str, ...] = ()
+    touched_owner_shards: tuple[str, ...] = ()
+    affected_years: tuple[int, ...] = ()

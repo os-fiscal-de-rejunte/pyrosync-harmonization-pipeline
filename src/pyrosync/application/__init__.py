@@ -10,6 +10,7 @@ from pyrosync.application.coordination.watermark_service import WatermarkService
 from pyrosync.application.dto import (
     CleanRequest,
     ExecutionPlan,
+    GoldBuildResult,
     HarmonizeRequest,
     IngestRequest,
     LayerExecutionSummary,
@@ -33,6 +34,7 @@ __all__ = [
     "CleanRequest",
     "DispatchItemResult",
     "ExecutionPlan",
+    "GoldBuildResult",
     "GoldDimensionBuilderUseCase",
     "GoldHarmonizationUseCase",
     "HarmonizeRequest",
