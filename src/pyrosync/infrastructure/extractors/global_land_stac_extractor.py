@@ -21,7 +21,7 @@ from numpy.typing import NDArray
 from pyrosync.domain.contracts.arrow_schemas import BRONZE_APPEEARS_ARROW_SCHEMA
 from pyrosync.domain.exceptions import ConfigurationError
 from pyrosync.domain.models.entities import GlobalWorkUnit
-from pyrosync.domain.models.enums import SourceAPI, WorkUnitStatus
+from pyrosync.domain.models.enums import SourceAPI
 from pyrosync.domain.models.value_objects import DateWindow, IngestionAudit
 from pyrosync.domain.ports.checkpoints import TileCacheLedgerPort
 from pyrosync.domain.ports.extractors import GlobalBatchExtractorPort
@@ -40,6 +40,7 @@ from pyrosync.infrastructure.extractors.cmr_global_mask_extractor import (
     _parse_item_date,
     _safe_token,
     _sinusoidal_tile_bbox,
+    _TileGranuleBatch,
 )
 from pyrosync.infrastructure.extractors.cmr_lpdaac_extractor import (
     DEFAULT_CMR_BASE_URL,
@@ -245,7 +246,11 @@ def _decode_sinusoidal_land_hdf4_sync(
             raw = np.asarray(sds.get())
             attrs = sds.attributes() if hasattr(sds, "attributes") else {}
             raw_fill = attrs.get("_FillValue")
-            nodata = float(raw_fill) if isinstance(raw_fill, (int, float)) else None
+            nodata = (
+                float(raw_fill)
+                if isinstance(raw_fill, (int, float, np.number)) and not isinstance(raw_fill, bool)
+                else None
+            )
             scale = float(attrs.get("scale_factor", 1.0))
             offset = float(attrs.get("add_offset", 0.0))
             arr = _scale_modis_land_array(
@@ -382,37 +387,32 @@ class GlobalLandStacExtractor(GlobalBatchExtractorPort):
 
         lfs: list[pl.LazyFrame] = []
         last_audit = empty_audit
+        batch = _TileGranuleBatch(self._tile_ledger, tile_id, unit.product)
         with tempfile.TemporaryDirectory(prefix="pyrosync_land_stac_") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
-            for idx, item in enumerate(items):
-                item_date = _parse_item_date(item, unit.window.start)
-                obs_date = (
-                    date(target_year, 1, 1)
-                    if (is_annual_lc and resolved_lc_year != target_year)
-                    else item_date
-                )
-                ledger_date = date(target_year, 1, 1) if is_annual_lc else item_date
-                if self._tile_ledger.has_tile_granule(tile_id, unit.product, ledger_date):
-                    continue
-                assets = item.get("assets", {})
-                if not isinstance(assets, Mapping):
-                    continue
-                item_token = _safe_token(str(item.get("id") or f"item_{idx}"))
-                claimed = False
-                item_row_count = 0
-                try:
+            try:
+                for idx, item in enumerate(items):
+                    item_date = _parse_item_date(item, unit.window.start)
+                    obs_date = (
+                        date(target_year, 1, 1)
+                        if (is_annual_lc and resolved_lc_year != target_year)
+                        else item_date
+                    )
+                    ledger_date = date(target_year, 1, 1) if is_annual_lc else item_date
+                    if batch.is_completed(ledger_date):
+                        continue
+                    assets = item.get("assets", {})
+                    if not isinstance(assets, Mapping):
+                        continue
+                    item_token = _safe_token(str(item.get("id") or f"item_{idx}"))
+                    claimed = False
+                    item_row_count = 0
                     for layer_name in candidate_layers:
                         href = _extract_asset_href(assets, (layer_name,))
                         if href is None:
                             continue
                         if not claimed:
-                            if not self._tile_ledger.claim_tile_granule(
-                                tile_id,
-                                unit.product,
-                                ledger_date,
-                                href.split("?", 1)[0],
-                                WorkUnitStatus.IN_PROGRESS,
-                            ):
+                            if not batch.claim(ledger_date, href.split("?", 1)[0]):
                                 break
                             claimed = True
 
@@ -458,20 +458,13 @@ class GlobalLandStacExtractor(GlobalBatchExtractorPort):
                         )
                         lfs.append(decoded)
                     if claimed:
-                        self._tile_ledger.mark_tile_granule_status(
-                            tile_id,
-                            unit.product,
-                            ledger_date,
-                            WorkUnitStatus.COMPLETED,
-                            sha256=last_audit.payload_checksum_sha256,
-                            row_count=item_row_count,
+                        batch.stage_completed(
+                            ledger_date, last_audit.payload_checksum_sha256, item_row_count
                         )
-                except Exception:
-                    if claimed:
-                        self._tile_ledger.mark_tile_granule_status(
-                            tile_id, unit.product, ledger_date, WorkUnitStatus.FAILED
-                        )
-                    raise
+            except Exception:
+                batch.fail_all()
+                raise
+        batch.commit_all()
 
         if not lfs:
             return empty_bronze_lazyframe(BRONZE_APPEEARS_ARROW_SCHEMA), last_audit
@@ -517,26 +510,25 @@ class GlobalLandStacExtractor(GlobalBatchExtractorPort):
         loop = asyncio.get_running_loop()
         lfs: list[pl.LazyFrame] = []
         last_audit = empty_audit
+        batch = _TileGranuleBatch(self._tile_ledger, tile_id, unit.product)
         with tempfile.TemporaryDirectory(prefix="pyrosync_land_cmr_") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
-            for idx, granule in enumerate(matching):
-                granule_date = granule.time_start.date()
-                obs_date = (
-                    date(target_year, 1, 1)
-                    if (is_annual_lc and resolved_lc_year != target_year)
-                    else granule_date
-                )
-                ledger_date = date(target_year, 1, 1) if is_annual_lc else granule_date
-                if self._tile_ledger.has_tile_granule(tile_id, unit.product, ledger_date):
-                    continue
-                clean_url = granule.download_url.split("?", 1)[0]
-                if not self._tile_ledger.claim_tile_granule(
-                    tile_id, unit.product, ledger_date, clean_url, WorkUnitStatus.IN_PROGRESS
-                ):
-                    continue
-                safe_gid = _safe_token(granule.granule_id)
-                local_hdf = tmp_dir / f"{idx}_{safe_gid}.hdf"
-                try:
+            try:
+                for idx, granule in enumerate(matching):
+                    granule_date = granule.time_start.date()
+                    obs_date = (
+                        date(target_year, 1, 1)
+                        if (is_annual_lc and resolved_lc_year != target_year)
+                        else granule_date
+                    )
+                    ledger_date = date(target_year, 1, 1) if is_annual_lc else granule_date
+                    if batch.is_completed(ledger_date):
+                        continue
+                    clean_url = granule.download_url.split("?", 1)[0]
+                    if not batch.claim(ledger_date, clean_url):
+                        continue
+                    safe_gid = _safe_token(granule.granule_id)
+                    local_hdf = tmp_dir / f"{idx}_{safe_gid}.hdf"
                     _, dl_sha = await self._download_client.stream_to_file(
                         granule.download_url, local_hdf, tokens=1.0
                     )
@@ -579,19 +571,11 @@ class GlobalLandStacExtractor(GlobalBatchExtractorPort):
                             decoded.select(pl.len()).collect(engine="streaming").item()
                         )
                         lfs.append(decoded)
-                    self._tile_ledger.mark_tile_granule_status(
-                        tile_id,
-                        unit.product,
-                        ledger_date,
-                        WorkUnitStatus.COMPLETED,
-                        sha256=sha,
-                        row_count=item_row_count,
-                    )
-                except Exception:
-                    self._tile_ledger.mark_tile_granule_status(
-                        tile_id, unit.product, ledger_date, WorkUnitStatus.FAILED
-                    )
-                    raise
+                    batch.stage_completed(ledger_date, sha, item_row_count)
+            except Exception:
+                batch.fail_all()
+                raise
+        batch.commit_all()
 
         if not lfs:
             return empty_bronze_lazyframe(BRONZE_APPEEARS_ARROW_SCHEMA), last_audit

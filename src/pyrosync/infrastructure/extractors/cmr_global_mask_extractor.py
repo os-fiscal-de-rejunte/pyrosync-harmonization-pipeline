@@ -49,6 +49,49 @@ def _safe_token(value: str) -> str:
     return _SAFE_TOKEN_RE.sub("_", Path(value).name).strip("._") or "item"
 
 
+class _TileGranuleBatch:
+    """Defers tile_granules COMPLETED commits until all items in a batch succeed."""
+
+    def __init__(self, ledger: TileCacheLedgerPort, tile_id: str, product: str) -> None:
+        self._ledger = ledger
+        self._tile_id = tile_id
+        self._product = product
+        self._claimed_dates: list[date] = []
+        self._pending: list[tuple[date, str, int]] = []
+
+    def is_completed(self, obs_date: date) -> bool:
+        return self._ledger.has_tile_granule(self._tile_id, self._product, obs_date)
+
+    def claim(self, obs_date: date, source_uri: str) -> bool:
+        if not self._ledger.claim_tile_granule(
+            self._tile_id, self._product, obs_date, source_uri, WorkUnitStatus.IN_PROGRESS
+        ):
+            return False
+        if obs_date not in self._claimed_dates:
+            self._claimed_dates.append(obs_date)
+        return True
+
+    def stage_completed(self, obs_date: date, sha256: str, row_count: int) -> None:
+        self._pending.append((obs_date, sha256, row_count))
+
+    def commit_all(self) -> None:
+        for obs_date, sha256, row_count in self._pending:
+            self._ledger.mark_tile_granule_status(
+                self._tile_id,
+                self._product,
+                obs_date,
+                WorkUnitStatus.COMPLETED,
+                sha256=sha256,
+                row_count=row_count,
+            )
+
+    def fail_all(self) -> None:
+        for obs_date in self._claimed_dates:
+            self._ledger.mark_tile_granule_status(
+                self._tile_id, self._product, obs_date, WorkUnitStatus.FAILED
+            )
+
+
 def _sinusoidal_tile_bbox(tile_id: str) -> BoundingBox:
     h, v = parse_tile_id(tile_id)
     lat_2d, lon_2d, valid = sinusoidal_grid_latlon(h, v, nrows=12, ncols=12)
@@ -220,35 +263,30 @@ class CmrGlobalMaskExtractor(GlobalBatchExtractorPort):
 
         lfs: list[pl.LazyFrame] = []
         last_audit = empty_audit
+        batch = _TileGranuleBatch(self._tile_ledger, tile_id, unit.product)
         with tempfile.TemporaryDirectory(prefix="pyrosync_mpc_cog_") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
-            for idx, item in enumerate(items):
-                item_date = _parse_item_date(item, unit.window.start)
-                if self._tile_ledger.has_tile_granule(tile_id, unit.product, item_date):
-                    continue
-                assets = item.get("assets", {})
-                if not isinstance(assets, Mapping):
-                    continue
-                fire_href = _extract_asset_href(assets, ("FireMask", "firemask", "fire_mask"))
-                if fire_href is None:
-                    continue
-                if not self._tile_ledger.claim_tile_granule(
-                    tile_id,
-                    unit.product,
-                    item_date,
-                    fire_href.split("?", 1)[0],
-                    WorkUnitStatus.IN_PROGRESS,
-                ):
-                    continue
+            try:
+                for idx, item in enumerate(items):
+                    item_date = _parse_item_date(item, unit.window.start)
+                    if batch.is_completed(item_date):
+                        continue
+                    assets = item.get("assets", {})
+                    if not isinstance(assets, Mapping):
+                        continue
+                    fire_href = _extract_asset_href(assets, ("FireMask", "firemask", "fire_mask"))
+                    if fire_href is None:
+                        continue
+                    if not batch.claim(item_date, fire_href.split("?", 1)[0]):
+                        continue
 
-                qa_href = _extract_asset_href(assets, ("QA", "qa"))
-                frp_href = _extract_asset_href(assets, ("MaxFRP", "maxfrp", "max_frp"))
-                item_token = _safe_token(str(item.get("id") or f"item_{idx}"))
-                fire_tmp = tmp_dir / f"{idx}_{item_token}_fire.tif"
-                qa_tmp = tmp_dir / f"{idx}_{item_token}_qa.tif" if qa_href else None
-                frp_tmp = tmp_dir / f"{idx}_{item_token}_frp.tif" if frp_href else None
+                    qa_href = _extract_asset_href(assets, ("QA", "qa"))
+                    frp_href = _extract_asset_href(assets, ("MaxFRP", "maxfrp", "max_frp"))
+                    item_token = _safe_token(str(item.get("id") or f"item_{idx}"))
+                    fire_tmp = tmp_dir / f"{idx}_{item_token}_fire.tif"
+                    qa_tmp = tmp_dir / f"{idx}_{item_token}_qa.tif" if qa_href else None
+                    frp_tmp = tmp_dir / f"{idx}_{item_token}_frp.tif" if frp_href else None
 
-                try:
                     _, dl_sha = await self._public_download_client.stream_to_file(
                         fire_href, fire_tmp, tokens=1.0
                     )
@@ -292,23 +330,12 @@ class CmrGlobalMaskExtractor(GlobalBatchExtractorPort):
                         ),
                     )
                     row_count = int(decoded.select(pl.len()).collect(engine="streaming").item())
-                    self._tile_ledger.mark_tile_granule_status(
-                        tile_id,
-                        unit.product,
-                        item_date,
-                        WorkUnitStatus.COMPLETED,
-                        sha256=sha,
-                        row_count=row_count,
-                    )
+                    batch.stage_completed(item_date, sha, row_count)
                     lfs.append(decoded)
-                except Exception:
-                    self._tile_ledger.mark_tile_granule_status(
-                        tile_id,
-                        unit.product,
-                        item_date,
-                        WorkUnitStatus.FAILED,
-                    )
-                    raise
+            except Exception:
+                batch.fail_all()
+                raise
+        batch.commit_all()
 
         if not lfs:
             return empty_bronze_lazyframe(BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA), last_audit
@@ -334,25 +361,24 @@ class CmrGlobalMaskExtractor(GlobalBatchExtractorPort):
         loop = asyncio.get_running_loop()
         lfs: list[pl.LazyFrame] = []
         last_audit = empty_audit
+        batch = _TileGranuleBatch(self._tile_ledger, tile_id, unit.product)
 
         with tempfile.TemporaryDirectory(prefix="pyrosync_cmr_global_") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
-            for idx, granule in enumerate(matching):
-                obs_date = granule.time_start.date()
-                if self._tile_ledger.has_tile_granule(tile_id, unit.product, obs_date):
-                    continue
-                clean_url = granule.download_url.split("?", 1)[0]
-                if not self._tile_ledger.claim_tile_granule(
-                    tile_id, unit.product, obs_date, clean_url, WorkUnitStatus.IN_PROGRESS
-                ):
-                    continue
+            try:
+                for idx, granule in enumerate(matching):
+                    obs_date = granule.time_start.date()
+                    if batch.is_completed(obs_date):
+                        continue
+                    clean_url = granule.download_url.split("?", 1)[0]
+                    if not batch.claim(obs_date, clean_url):
+                        continue
 
-                ext = Path(clean_url).suffix or (
-                    ".hdf" if base_product in _MODIS_PLATFORM else ".h5"
-                )
-                safe_gid = _safe_token(granule.granule_id)
-                local_tmp = tmp_dir / f"{idx}_{safe_gid}{ext}"
-                try:
+                    ext = Path(clean_url).suffix or (
+                        ".hdf" if base_product in _MODIS_PLATFORM else ".h5"
+                    )
+                    safe_gid = _safe_token(granule.granule_id)
+                    local_tmp = tmp_dir / f"{idx}_{safe_gid}{ext}"
                     _, dl_sha = await self._download_client.stream_to_file(
                         granule.download_url, local_tmp, tokens=1.0
                     )
@@ -401,23 +427,12 @@ class CmrGlobalMaskExtractor(GlobalBatchExtractorPort):
                             ),
                         )
                     row_count = int(decoded.select(pl.len()).collect(engine="streaming").item())
-                    self._tile_ledger.mark_tile_granule_status(
-                        tile_id,
-                        unit.product,
-                        obs_date,
-                        WorkUnitStatus.COMPLETED,
-                        sha256=sha,
-                        row_count=row_count,
-                    )
+                    batch.stage_completed(obs_date, sha, row_count)
                     lfs.append(decoded)
-                except Exception:
-                    self._tile_ledger.mark_tile_granule_status(
-                        tile_id,
-                        unit.product,
-                        obs_date,
-                        WorkUnitStatus.FAILED,
-                    )
-                    raise
+            except Exception:
+                batch.fail_all()
+                raise
+        batch.commit_all()
 
         if not lfs:
             return empty_bronze_lazyframe(BRONZE_COMPACT_MASK_CELLS_ARROW_SCHEMA), last_audit

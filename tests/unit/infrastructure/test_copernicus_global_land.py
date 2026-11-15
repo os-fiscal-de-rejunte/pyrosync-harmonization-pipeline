@@ -25,7 +25,7 @@ from pyrosync.domain.contracts.arrow_schemas import (
     SILVER_LAND_ARROW_SCHEMA,
     arrow_schema_to_polars,
 )
-from pyrosync.domain.exceptions import ConfigurationError
+from pyrosync.domain.exceptions import ConfigurationError, PyroSyncError
 from pyrosync.domain.models.entities import GlobalWorkUnit
 from pyrosync.domain.models.enums import ProcessingTier, SourceAPI
 from pyrosync.domain.models.value_objects import DateWindow
@@ -779,7 +779,9 @@ async def test_cmr_sinusoidal_land_fallback_s3_bucket_and_client_isolation(
 
                 def select(self, sds_name: str) -> _FakeSds:
                     if sds_name == "LC_Type1":
-                        return _FakeSds(np.full((24, 24), 8, dtype=np.uint8), {"_FillValue": 255})
+                        lc_arr = np.full((24, 24), 8, dtype=np.uint8)
+                        lc_arr[0, :] = 255
+                        return _FakeSds(lc_arr, {"_FillValue": np.uint8(255)})
                     if sds_name == "250m 16 days NDVI":
                         return _FakeSds(
                             np.full((48, 48), 5500, dtype=np.int16),
@@ -866,3 +868,106 @@ async def test_cmr_sinusoidal_land_fallback_s3_bucket_and_client_isolation(
         assert land_ext._http._client.auth is None
         assert land_ext._download_client._client.auth is not None
         assert land_ext._http is not land_ext._download_client
+
+
+@pytest.mark.asyncio
+async def test_global_land_stac_defers_ledger_commits_until_unit_succeeds(
+    tmp_path: Path,
+) -> None:
+    checkpoints = SqliteCheckpointStore(tmp_path / "state.db")
+    blob_store = RawBlobStore(tmp_path / "raw_blobs")
+    lut_store = SinusoidalH3LutStore(tmp_path / "luts")
+    limiter = TokenBucketRateLimiter(
+        capacity=5000.0, refill_rate_per_sec=100.0, sleep_fn=_instant_sleep
+    )
+
+    x_min, _, x_max, y_max = sinusoidal_tile_bounds_m(13, 9)
+    px = (x_max - x_min) / 24
+    crs_proj4 = f"+proj=sinu +lon_0=0 +x_0=0 +y_0=0 +R={R_EARTH_M} +units=m +no_defs"
+    ndvi_tif = tmp_path / "ndvi_item.tif"
+    with rasterio.open(
+        ndvi_tif,
+        "w",
+        driver="GTiff",
+        height=24,
+        width=24,
+        count=1,
+        dtype=np.int16,
+        crs=crs_proj4,
+        transform=from_origin(x_min, y_max, px, px),
+    ) as dst:
+        dst.write(np.full((1, 24, 24), 6000, dtype=np.int16))
+    ndvi_bytes = ndvi_tif.read_bytes()
+    fail_second = True
+
+    def _second_item_resp(_req: httpx.Request) -> httpx.Response:
+        if fail_second:
+            return httpx.Response(500, text="stac item outage")
+        return httpx.Response(200, content=ndvi_bytes)
+
+    def _fake_stac(_q: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": "MOD13Q1.A2026001.h13v09.061",
+                "properties": {"datetime": "2026-01-01T00:00:00Z"},
+                "assets": {"_250m_16_days_NDVI": {"href": "https://mpc-land.test/ndvi_1.tif"}},
+            },
+            {
+                "id": "MOD13Q1.A2026017.h13v09.061",
+                "properties": {"datetime": "2026-01-17T00:00:00Z"},
+                "assets": {"_250m_16_days_NDVI": {"href": "https://mpc-land.test/ndvi_2.tif"}},
+            },
+        ]
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://mpc-land.test/ndvi_1.tif").mock(
+            return_value=httpx.Response(200, content=ndvi_bytes)
+        )
+        router.get("https://mpc-land.test/ndvi_2.tif").mock(side_effect=_second_item_resp)
+
+        async with (
+            httpx.AsyncClient() as raw_http,
+            ResilientHttpClient(
+                raw_http,
+                rate_limiter=limiter,
+                max_attempts=1,
+                min_wait_seconds=0.01,
+                sleep_fn=_instant_sleep,
+            ) as http_client,
+        ):
+            ext = GlobalLandStacExtractor(
+                http_client=http_client,
+                raw_blob_store=blob_store,
+                tile_ledger=checkpoints,
+                lut_store=lut_store,
+                grid_resolution=6,
+                stac_search_fn=_fake_stac,
+            )
+            unit = GlobalWorkUnit(
+                unit_id="land-defer-vi",
+                source_api=SourceAPI.APPEEARS,
+                product="MOD13Q1.061",
+                tier=ProcessingTier.SP,
+                window=DateWindow(date(2026, 1, 1), date(2026, 2, 1)),
+                tile_id="h13v09",
+                target_shards=(),
+            )
+            with pytest.raises(PyroSyncError, match="HTTP 500"):
+                await ext.extract_global_batch(unit, run_id="run-land-defer-1")
+
+            assert not checkpoints.has_tile_granule("h13v09", "MOD13Q1.061", date(2026, 1, 1))
+            assert not checkpoints.has_tile_granule("h13v09", "MOD13Q1.061", date(2026, 1, 17))
+            with closing(sqlite3.connect(tmp_path / "state.db")) as conn:
+                statuses = dict(
+                    conn.execute(
+                        "SELECT obs_date, status FROM tile_granules WHERE product = 'MOD13Q1.061'"
+                    ).fetchall()
+                )
+            assert statuses == {"2026-01-01": "FAILED", "2026-01-17": "FAILED"}
+
+            fail_second = False
+            lf, _ = await ext.extract_global_batch(unit, run_id="run-land-defer-2")
+            df = lf.collect()
+            assert {date(2026, 1, 1), date(2026, 1, 17)} == set(df["obs_date"].to_list())
+            assert checkpoints.has_tile_granule("h13v09", "MOD13Q1.061", date(2026, 1, 1))
+            assert checkpoints.has_tile_granule("h13v09", "MOD13Q1.061", date(2026, 1, 17))
