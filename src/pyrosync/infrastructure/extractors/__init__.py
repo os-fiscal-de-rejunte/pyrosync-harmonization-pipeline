@@ -6,6 +6,7 @@ from pyrosync.infrastructure.extractors.cmr_lpdaac_extractor import CmrLpDaacExt
 from pyrosync.infrastructure.extractors.factory import ExtractorFactory
 from pyrosync.infrastructure.extractors.firms_extractor import FirmsExtractor
 from pyrosync.infrastructure.extractors.firms_global_extractor import FirmsGlobalExtractor
+from pyrosync.infrastructure.extractors.gesdisc_merra2_extractor import GesdiscMerra2Extractor
 from pyrosync.infrastructure.extractors.ornl_modis_extractor import (
     OrnlModisExtractor,
     plan_ornl_geodesic_tiles,
@@ -15,6 +16,7 @@ from pyrosync.infrastructure.extractors.power_extractor import (
     plan_power_tiles,
     snap_merra2_points,
 )
+from pyrosync.infrastructure.extractors.power_s3_zarr_extractor import PowerS3ZarrExtractor
 
 __all__ = [
     "AppeearsExtractor",
@@ -23,8 +25,10 @@ __all__ = [
     "ExtractorFactory",
     "FirmsExtractor",
     "FirmsGlobalExtractor",
+    "GesdiscMerra2Extractor",
     "OrnlModisExtractor",
     "PowerExtractor",
+    "PowerS3ZarrExtractor",
     "plan_ornl_geodesic_tiles",
     "plan_power_tiles",
     "snap_merra2_points",
