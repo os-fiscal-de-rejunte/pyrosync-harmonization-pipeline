@@ -79,9 +79,14 @@ class SilverLandTransformer(SilverTransformerPort):
         )
 
         tagged = pre_valid.with_columns(
-            pl.when(layer_lower.str.contains("nasadem") | product_lower.str.contains("nasadem"))
+            pl.when(
+                layer_lower.str.contains("nasadem|cop30_dem|dem")
+                | product_lower.str.contains("nasadem|copernicus_dem")
+            )
             .then(pl.lit("DEM"))
-            .when(layer_lower.str.contains("lc_type") | product_lower.str.contains("mcd12q1"))
+            .when(
+                layer_lower.str.contains("lc_type") | product_lower.str.contains("mcd12q1|mod12q1")
+            )
             .then(pl.lit("LC_TYPE1"))
             .when(layer_lower.str.contains("ndvi"))
             .then(pl.lit("NDVI"))

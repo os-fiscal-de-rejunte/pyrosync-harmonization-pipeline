@@ -23,8 +23,9 @@ from pyrosync.application.use_cases.silver_cleaning import SilverCleaningUseCase
 from pyrosync.application.use_cases.sp_backfill_reconciler import SpBackfillReconcilerUseCase
 from pyrosync.domain.exceptions import AuthenticationError, ConfigurationError
 from pyrosync.domain.models.entities import SensorSpec, SpatialShardSpec
+from pyrosync.domain.models.enums import SourceAPI
 from pyrosync.domain.policies.global_sharding import shards_from_aoi_presets
-from pyrosync.domain.ports.extractors import DataExtractorPort
+from pyrosync.domain.ports.extractors import DataExtractorPort, GlobalBatchExtractorPort
 from pyrosync.domain.ports.harmonization import FireEventClusteringStrategyPort
 from pyrosync.domain.ports.repositories import (
     MedallionDatabaseSinkPort,
@@ -42,14 +43,27 @@ from pyrosync.infrastructure.config.yaml_loader import (
 )
 from pyrosync.infrastructure.decoders.geotiff_appeears_decoder import GeoTiffAppeearsDecoder
 from pyrosync.infrastructure.decoders.hdf5_viirs_decoder import Hdf5ViirsDecoder
+from pyrosync.infrastructure.decoders.modis_mask_decoder import ModisMaskDecoder
 from pyrosync.infrastructure.decoders.ornl_grid_decoder import OrnlGridDecoder
-from pyrosync.infrastructure.decoders.sinusoidal_proj import SinusoidalTileResolver
+from pyrosync.infrastructure.decoders.sinusoidal_proj import (
+    SinusoidalH3LutStore,
+    SinusoidalTileResolver,
+)
 from pyrosync.infrastructure.extractors.appeears_extractor import AppeearsExtractor
+from pyrosync.infrastructure.extractors.cmr_global_mask_extractor import CmrGlobalMaskExtractor
 from pyrosync.infrastructure.extractors.cmr_lpdaac_extractor import CmrLpDaacExtractor
+from pyrosync.infrastructure.extractors.cmr_mod44b_extractor import CmrMod44bExtractor
+from pyrosync.infrastructure.extractors.copernicus_dem_s3_extractor import (
+    CopernicusDemS3Extractor,
+)
 from pyrosync.infrastructure.extractors.factory import ExtractorFactory
 from pyrosync.infrastructure.extractors.firms_extractor import FirmsExtractor
+from pyrosync.infrastructure.extractors.firms_global_extractor import FirmsGlobalExtractor
+from pyrosync.infrastructure.extractors.gesdisc_merra2_extractor import GesdiscMerra2Extractor
+from pyrosync.infrastructure.extractors.global_land_stac_extractor import GlobalLandStacExtractor
 from pyrosync.infrastructure.extractors.ornl_modis_extractor import OrnlModisExtractor
 from pyrosync.infrastructure.extractors.power_extractor import PowerExtractor
+from pyrosync.infrastructure.extractors.power_s3_zarr_extractor import PowerS3ZarrExtractor
 from pyrosync.infrastructure.harmonization.empirical_frp_strategy import (
     EmpiricalPowerLawFrpStrategy,
 )
@@ -405,12 +419,42 @@ def build_container(
         )
 
         extractors_list: list[DataExtractorPort] = []
+        global_extractors_list: list[GlobalBatchExtractorPort] = []
         firms_extractor: FirmsExtractor | None = None
         if has_firms:
             firms_extractor = FirmsExtractor(
                 firms_client, raw_blob_store, loaded_settings.firms_map_key
             )
             extractors_list.append(firms_extractor)
+            global_extractors_list.append(
+                FirmsGlobalExtractor(
+                    firms_client,
+                    raw_blob_store,
+                    loaded_settings.firms_map_key,
+                    shard_resolution=shards_manifest.shard_resolution,
+                )
+            )
+
+        lut_dir = loaded_settings.data_dir / "reference" / "sinusoidal_h3_lut"
+        lut_store = SinusoidalH3LutStore(lut_dir, shard_resolution=shards_manifest.shard_resolution)
+        modis_mask_decoder = ModisMaskDecoder(lut_store, grid_resolution=grid_res)
+        viirs_decoder = Hdf5ViirsDecoder()
+        geotiff_decoder = GeoTiffAppeearsDecoder(grid_resolution=grid_res)
+
+        appeears_extractor = AppeearsExtractor(
+            appeears_client,
+            appeears_auth,
+            checkpoint_store,
+            raw_blob_store,
+            geotiff_decoder,
+            tile_ledger=checkpoint_store,
+            shard_resolution=shards_manifest.shard_resolution,
+            executor=decoder_executor,
+            initial_poll_seconds=appeears_initial_poll_seconds,
+            max_poll_seconds=appeears_max_poll_seconds,
+            sleep_fn=sleep_fn,
+            active_task_semaphore=asyncio.Semaphore(3),
+        )
 
         extractors_list.extend(
             [
@@ -429,28 +473,110 @@ def build_container(
                     cmr_search_client,
                     cmr_download_client,
                     raw_blob_store,
-                    Hdf5ViirsDecoder(),
+                    viirs_decoder,
                     executor=decoder_executor,
                     mask_mode=loaded_settings.viirs_mask_mode,
                 ),
-                AppeearsExtractor(
-                    appeears_client,
-                    appeears_auth,
-                    checkpoint_store,
+                appeears_extractor,
+            ]
+        )
+
+        global_extractors_list.extend(
+            [
+                CmrGlobalMaskExtractor(
+                    cmr_search_client,
+                    cmr_download_client,
                     raw_blob_store,
-                    GeoTiffAppeearsDecoder(grid_resolution=grid_res),
+                    checkpoint_store,
+                    lut_store,
+                    modis_mask_decoder,
+                    viirs_decoder,
+                    source_api=SourceAPI.CMR_LPDAAC,
+                    mask_source=loaded_settings.mask_source,
+                    grid_resolution=grid_res,
                     executor=decoder_executor,
-                    initial_poll_seconds=appeears_initial_poll_seconds,
-                    max_poll_seconds=appeears_max_poll_seconds,
-                    sleep_fn=sleep_fn,
-                    active_task_semaphore=asyncio.Semaphore(3),
+                ),
+                CmrGlobalMaskExtractor(
+                    cmr_search_client,
+                    cmr_download_client,
+                    raw_blob_store,
+                    checkpoint_store,
+                    lut_store,
+                    modis_mask_decoder,
+                    viirs_decoder,
+                    source_api=SourceAPI.ORNL_MODIS,
+                    mask_source=loaded_settings.mask_source,
+                    grid_resolution=grid_res,
+                    executor=decoder_executor,
                 ),
             ]
         )
 
-        extractor_factory = ExtractorFactory(extractors_list)
+        if loaded_settings.weather_source == "power_s3_zarr":
+            global_extractors_list.append(
+                PowerS3ZarrExtractor(
+                    shard_resolution=shards_manifest.shard_resolution,
+                    executor=decoder_executor,
+                )
+            )
+        elif loaded_settings.weather_source == "gesdisc_merra2":
+            global_extractors_list.append(
+                GesdiscMerra2Extractor(
+                    cmr_download_client,
+                    raw_blob_store,
+                    shard_resolution=shards_manifest.shard_resolution,
+                    executor=decoder_executor,
+                )
+            )
+
+        if loaded_settings.land_source in {"mpc_cog", "cmr_sinusoidal"}:
+            global_extractors_list.append(
+                GlobalLandStacExtractor(
+                    cmr_download_client,
+                    raw_blob_store,
+                    checkpoint_store,
+                    lut_store,
+                    land_source=loaded_settings.land_source,
+                    grid_resolution=grid_res,
+                    executor=decoder_executor,
+                )
+            )
+        else:
+            global_extractors_list.append(appeears_extractor)
+
+        mod44b_extractor: GlobalBatchExtractorPort
+        if loaded_settings.mod44b_source == "cmr_hdf4":
+            mod44b_extractor = CmrMod44bExtractor(
+                cmr_search_client,
+                cmr_download_client,
+                raw_blob_store,
+                checkpoint_store,
+                lut_store,
+                grid_resolution=grid_res,
+                executor=decoder_executor,
+            )
+        else:
+            mod44b_extractor = appeears_extractor
+
+        dem_extractor = CopernicusDemS3Extractor(
+            grid_resolution=grid_res,
+            shard_resolution=shards_manifest.shard_resolution,
+            tile_ledger=checkpoint_store,
+            executor=decoder_executor,
+        )
+
+        extractor_factory = ExtractorFactory(
+            extractors_list,
+            global_extractors_list,
+            mod44b_extractor=mod44b_extractor,
+            dem_extractor=dem_extractor,
+        )
         extractors_map = {
             api: extractor_factory.create(api) for api in extractor_factory.supported_apis()
+        }
+        global_extractors_map = {
+            api: extractor_factory.create_global(api)
+            for api in extractor_factory.supported_global_apis()
         }
 
         tile_resolver = SinusoidalTileResolver()
@@ -476,6 +602,7 @@ def build_container(
             metrics=metrics,
             shards=shards,
             sensors=sensors,
+            global_extractors=global_extractors_map,
         )
 
         silver_transformers: dict[str, SilverTransformerPort] = {
