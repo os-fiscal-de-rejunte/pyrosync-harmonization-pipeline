@@ -208,6 +208,7 @@ def test_medallion_dataset_specs_cover_all_23_arrow_schemas_and_ddl_types() -> N
     assert arrow_type_to_postgres(pa.uint32()) == "BIGINT"
     assert arrow_type_to_postgres(pa.int64()) == "BIGINT"
     assert arrow_type_to_postgres(pa.int32()) == "INTEGER"
+    assert arrow_type_to_postgres(pa.uint16()) == "INTEGER"
     assert arrow_type_to_postgres(pa.uint8()) == "SMALLINT"
     assert arrow_type_to_postgres(pa.int8()) == "SMALLINT"
     assert arrow_type_to_postgres(pa.int16()) == "SMALLINT"
@@ -969,3 +970,157 @@ def test_selective_hot_gold_mirror_repository_filters_projects_and_gates_cold_la
         date(2025, 9, 30),
     ).collect()
     assert filtered_fc["h3_cell_sk"].to_list() == [2]
+
+
+def test_mirroring_and_hot_gold_use_scan_partitions_not_full_scan(tmp_path: Path) -> None:
+    class _SpyTrackedRepo:
+        def __init__(self, inner: AtomicPartitionedParquetRepository) -> None:
+            self._inner = inner
+            self.scan_calls: list[str] = []
+            self.scan_partitions_calls: list[tuple[str, tuple[str, ...], tuple[Any, ...]]] = []
+
+        def scan(
+            self,
+            dataset_name: str,
+            columns: Sequence[str] | None = None,
+            filters: pl.Expr | None = None,
+            expected_arrow_schema: pa.Schema | None = None,
+        ) -> pl.LazyFrame:
+            self.scan_calls.append(dataset_name)
+            return self._inner.scan(
+                dataset_name=dataset_name,
+                columns=columns,
+                filters=filters,
+                expected_arrow_schema=expected_arrow_schema,
+            )
+
+        def scan_partitions(
+            self,
+            dataset_name: str,
+            partition_cols: Sequence[str],
+            partitions: Sequence[tuple[str | int, ...]],
+            columns: Sequence[str] | None = None,
+            filters: pl.Expr | None = None,
+            expected_arrow_schema: pa.Schema | None = None,
+        ) -> pl.LazyFrame:
+            self.scan_partitions_calls.append(
+                (dataset_name, tuple(partition_cols), tuple(partitions))
+            )
+            return self._inner.scan_partitions(
+                dataset_name=dataset_name,
+                partition_cols=partition_cols,
+                partitions=partitions,
+                columns=columns,
+                filters=filters,
+                expected_arrow_schema=expected_arrow_schema,
+            )
+
+        def write_partitioned_atomic_tracked(
+            self,
+            lf: pl.LazyFrame,
+            dataset_name: str,
+            partition_cols: Sequence[str],
+            expected_arrow_schema: pa.Schema,
+            run_id: str,
+            replace_partitions: bool = True,
+            target_partitions: Sequence[tuple[str | int, ...]] | None = None,
+        ) -> tuple[int, tuple[tuple[str | int, ...], ...]]:
+            return self._inner.write_partitioned_atomic_tracked(
+                lf=lf,
+                dataset_name=dataset_name,
+                partition_cols=partition_cols,
+                expected_arrow_schema=expected_arrow_schema,
+                run_id=run_id,
+                replace_partitions=replace_partitions,
+                target_partitions=target_partitions,
+            )
+
+    h3_schema = arrow_schema_to_polars(GOLD_DIM_H3_CELL_ARROW_SCHEMA)
+    h3_lf = pl.DataFrame(
+        [
+            {
+                "h3_cell_sk": 1001,
+                "shard_id": "81817ffffffffff",
+                "h3_index": "86817264fffffff",
+                "grid_resolution": 6,
+                "h3_index_res5_parent": "85817267fffffff",
+                "h3_index_res6_parent": "86817264fffffff",
+                "centroid_lat": -8.75,
+                "centroid_lon": -45.5,
+                "cell_area_km2": 36.1,
+                "merra2_cell_key": 10,
+                "biome_group": "SAVANNA",
+                "is_polar_ice": False,
+                "static_water_mask": False,
+            }
+        ],
+        schema=h3_schema,
+    ).lazy()
+    merra_schema = arrow_schema_to_polars(GOLD_DIM_MERRA2_GRID_ARROW_SCHEMA)
+    merra_lf = pl.DataFrame(
+        [
+            {
+                "merra2_cell_key": 10,
+                "grid_lat": -8.5,
+                "grid_lon": -45.625,
+                "grid_resolution_deg": "0.5x0.625",
+            }
+        ],
+        schema=merra_schema,
+    ).lazy()
+    sensor_schema = arrow_schema_to_polars(GOLD_DIM_SENSOR_ARROW_SCHEMA)
+    sensor_lf = pl.DataFrame(
+        [
+            {
+                "sensor_key": 1,
+                "sensor_code": "MODIS_TERRA",
+                "instrument": "MODIS",
+                "satellite": "Terra",
+                "firms_sp_source": "MODIS_SP",
+                "firms_nrt_source": "MODIS_NRT",
+                "nominal_nadir_res_m": 1000,
+                "nadir_pixel_area_km2": 1.0,
+                "mir_band_name": "B21",
+                "tir_band_name": "B31",
+                "nominal_overpass_lst": "10:30",
+                "orbital_drift_flag": False,
+                "valid_from_date": date(2000, 1, 1),
+                "valid_to_date": date(9999, 12, 31),
+                "is_current": True,
+            }
+        ],
+        schema=sensor_schema,
+    ).lazy()
+
+    mirror_spy = _SpyTrackedRepo(AtomicPartitionedParquetRepository(tmp_path / "mirror"))
+    mirror_sink = _RecordingSink()
+    mirror_repo = MirroringPartitionedParquetRepository(mirror_spy, mirror_sink)
+    mirror_repo.write_partitioned_atomic(
+        h3_lf, "dim_h3_cell", ["shard_id"], GOLD_DIM_H3_CELL_ARROW_SCHEMA, run_id="m-1"
+    )
+    mirror_repo.write_partitioned_atomic(
+        merra_lf, "dim_merra2_grid", [], GOLD_DIM_MERRA2_GRID_ARROW_SCHEMA, run_id="m-2"
+    )
+    assert mirror_spy.scan_calls == ["dim_merra2_grid"]
+    assert mirror_spy.scan_partitions_calls == [
+        ("dim_h3_cell", ("shard_id",), (("81817ffffffffff",),))
+    ]
+
+    hot_spy = _SpyTrackedRepo(AtomicPartitionedParquetRepository(tmp_path / "hot"))
+    hot_sink = _RecordingSink()
+    hot_repo = SelectiveHotGoldMirrorRepository(
+        hot_spy,
+        hot_sink,
+        policy=BoundedHotTierSyncPolicy(),
+        as_of_date_fn=lambda: date(2025, 9, 15),
+    )
+    hot_repo.write_partitioned_atomic(
+        h3_lf, "dim_h3_cell", ["shard_id"], GOLD_DIM_H3_CELL_ARROW_SCHEMA, run_id="h-1"
+    )
+    hot_repo.write_partitioned_atomic(
+        sensor_lf, "dim_sensor", [], GOLD_DIM_SENSOR_ARROW_SCHEMA, run_id="h-2"
+    )
+    assert hot_spy.scan_calls == ["dim_sensor"]
+    assert hot_spy.scan_partitions_calls == [
+        ("dim_h3_cell", ("shard_id",), (("81817ffffffffff",),))
+    ]

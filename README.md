@@ -16,7 +16,7 @@ python -m venv .venv
 # Activate .venv, then install editable with dev tooling:
 pip install -e ".[dev]"
 
-# Optional planetary global-extractor dependencies (xarray, zarr, fsspec, s3fs, pystac-client, planetary-computer, duckdb):
+# Optional planetary global-extractor & S3 dependencies (xarray, zarr, fsspec, s3fs, boto3, pystac-client, planetary-computer, duckdb):
 pip install -e ".[planetary]"
 
 # Optional HDF4 decoder dependency (pyhdf) for cmr_hdf4 MOD44B workflows:

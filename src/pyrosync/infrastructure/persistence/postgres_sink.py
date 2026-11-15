@@ -165,14 +165,9 @@ def arrow_type_to_postgres(dt: pa.DataType) -> str:
         return "NUMERIC(20, 0)"
     if pa.types.is_uint32(dt) or pa.types.is_int64(dt):
         return "BIGINT"
-    if pa.types.is_int32(dt):
+    if pa.types.is_int32(dt) or pa.types.is_uint16(dt):
         return "INTEGER"
-    if (
-        pa.types.is_uint8(dt)
-        or pa.types.is_int8(dt)
-        or pa.types.is_int16(dt)
-        or pa.types.is_uint16(dt)
-    ):
+    if pa.types.is_uint8(dt) or pa.types.is_int8(dt) or pa.types.is_int16(dt):
         return "SMALLINT"
     if pa.types.is_float32(dt):
         return "REAL"
@@ -601,11 +596,16 @@ class MirroringPartitionedParquetRepository(PartitionedParquetRepositoryPort):
         if partition_cols and not touched_partitions:
             return rows_written
 
-        sync_lf = self._inner.scan(dataset_name, expected_arrow_schema=expected_arrow_schema)
         if partition_cols:
-            sync_lf = sync_lf.filter(_partition_tuples_filter(partition_cols, touched_partitions))
+            sync_lf = self._inner.scan_partitions(
+                dataset_name=dataset_name,
+                partition_cols=partition_cols,
+                partitions=touched_partitions,
+                expected_arrow_schema=expected_arrow_schema,
+            )
             partitions_arg: Sequence[tuple[str | int, ...]] | None = touched_partitions
         else:
+            sync_lf = self._inner.scan(dataset_name, expected_arrow_schema=expected_arrow_schema)
             partitions_arg = None
 
         self._db_sink.sync_dataset(

@@ -21,7 +21,6 @@ from pyrosync.infrastructure.persistence.postgres_sink import (
     HOT_MEDALLION_DATASET_SPECS,
     MEDALLION_DATASET_SPECS,
     TrackedParquetRepositoryProtocol,
-    _partition_tuples_filter,
 )
 
 
@@ -167,11 +166,16 @@ class SelectiveHotGoldMirrorRepository(PartitionedParquetRepositoryPort):
         if partition_cols and not touched_partitions:
             return rows_written
 
-        sync_lf = self._inner.scan(dataset_name, expected_arrow_schema=expected_arrow_schema)
         if partition_cols:
-            sync_lf = sync_lf.filter(_partition_tuples_filter(partition_cols, touched_partitions))
+            sync_lf = self._inner.scan_partitions(
+                dataset_name=dataset_name,
+                partition_cols=partition_cols,
+                partitions=touched_partitions,
+                expected_arrow_schema=expected_arrow_schema,
+            )
             partitions_arg: Sequence[tuple[str | int, ...]] | None = touched_partitions
         else:
+            sync_lf = self._inner.scan(dataset_name, expected_arrow_schema=expected_arrow_schema)
             partitions_arg = None
 
         if self._force_cold_sync:

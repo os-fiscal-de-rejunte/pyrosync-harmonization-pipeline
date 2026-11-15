@@ -37,6 +37,7 @@ planetary = [
     "pystac-client>=0.8",
     "planetary-computer>=1.0",
     "duckdb>=1.2",
+    "boto3>=1.35",
 ]
 hdf4 = [
     "pyhdf>=0.11",
@@ -101,5 +102,6 @@ module = [
     "planetary_computer.*",
     "duckdb.*",
     "pyhdf.*",
+    "boto3.*",
 ]
 ignore_missing_imports = true
