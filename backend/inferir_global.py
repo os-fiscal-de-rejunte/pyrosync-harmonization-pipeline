@@ -43,13 +43,31 @@ def main():
     if not np.isfinite(probabilidades).all() or ((probabilidades < 0) | (probabilidades > 1)).any():
         raise ValueError("Resultado do modelo inválido.")
     avaliacao = relatorio["modos"]["somente_clima"]["teste"]["espacial"]
+    hash_modelo = hashlib.sha256(caminho.read_bytes()).hexdigest()
+    avaliacao_global = None
+    arquivo_avaliacao = RAIZ / "docs" / "avaliacao_global" / "resultado.json"
+    if arquivo_avaliacao.exists():
+        documento = json.loads(arquivo_avaliacao.read_text(encoding="utf-8"))
+        if documento.get("sha256_modelo") == hash_modelo:
+            teste = documento["teste"]
+            avaliacao_global = {
+                "status_calibrador": documento["status"],
+                "paises_de_teste": [item["codigo"] for item in teste["por_pais"]],
+                "amostras_teste": teste["n"],
+                "positivos_teste": teste["positivos"],
+                "auc_media_paises": teste["macro_por_pais"]["bruto"]["roc_auc"],
+                "brier_bruto": teste["macro_por_pais"]["bruto"]["brier"],
+                "brier_calibrador_candidato": teste["macro_por_pais"]["calibrado"]["brier"],
+                "brier_referencia": teste["macro_por_pais"]["referencia"]["brier"],
+            }
     print(
         json.dumps(
             {
                 "valores": probabilidades.tolist(),
                 "calibrado": pacote["calibrador"] is not None,
                 "avaliacao_espacial_no_piloto": {"roc_auc": avaliacao.get("roc_auc")},
-                "sha256_modelo": hashlib.sha256(caminho.read_bytes()).hexdigest(),
+                "avaliacao_global_independente": avaliacao_global,
+                "sha256_modelo": hash_modelo,
             },
             allow_nan=False,
         )

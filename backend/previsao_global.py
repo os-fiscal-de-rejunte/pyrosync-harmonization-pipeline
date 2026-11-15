@@ -257,6 +257,9 @@ def _prever(pais, area, regiao, limite, cursor, regioes_configuradas):
         "avaliacao_espacial_no_piloto": resultado["avaliacao_espacial_no_piloto"]
         if resultado
         else None,
+        "avaliacao_global_independente": resultado.get("avaliacao_global_independente")
+        if resultado
+        else None,
         "sha256_modelo": resultado["sha256_modelo"] if resultado else None,
         "proximo_cursor": proximo,
         "interpretacao": "Saída do modelo para a chance condicional de detectar ao menos um "

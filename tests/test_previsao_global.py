@@ -59,6 +59,7 @@ def test_previsao_granada_usa_modelo_existente_e_avisa_limitacoes(monkeypatch):
             "valores": [0.2] * len(entradas),
             "calibrado": False,
             "avaliacao_espacial_no_piloto": {"roc_auc": 0.49},
+            "avaliacao_global_independente": {"status_calibrador": "nao_aprovado"},
             "sha256_modelo": "modelo-existente",
         }
 
@@ -72,6 +73,7 @@ def test_previsao_granada_usa_modelo_existente_e_avisa_limitacoes(monkeypatch):
     assert dados["regiao"] == "Saint George"
     assert dados["status"] == "experimental_nao_operacional"
     assert not dados["calibrado"]
+    assert dados["avaliacao_global_independente"]["status_calibrador"] == "nao_aprovado"
     assert "não há validação" in dados["aviso"]
     assert dados["features"] and len(chamadas) == len(dados["features"])
     assert all(c["properties"]["probabilidade_condicional"] == 0.2 for c in dados["features"])

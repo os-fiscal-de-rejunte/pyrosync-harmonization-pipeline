@@ -1,0 +1,32 @@
+{
+  "versao": 1,
+  "descricao": "Amostra exploratória de recortes regionais, com países independentes do piloto MATOPIBA.",
+  "datas": [
+    {"inicio": "2026-02-01", "fim": "2026-02-07"},
+    {"inicio": "2026-05-01", "fim": "2026-05-07"},
+    {"inicio": "2026-08-01", "fim": "2026-08-07"},
+    {"inicio": "2026-10-01", "fim": "2026-10-07"}
+  ],
+  "areas": [
+    {"pais": "United States of America", "codigo": "USA", "conjunto": "calibracao", "area": [-122, 37, -120, 39]},
+    {"pais": "Australia", "codigo": "AUS", "conjunto": "calibracao", "area": [149, -36, 151, -34]},
+    {"pais": "Indonesia", "codigo": "IDN", "conjunto": "calibracao", "area": [112, -3, 114, -1]},
+    {"pais": "South Africa", "codigo": "ZAF", "conjunto": "calibracao", "area": [29, -25, 31, -23]},
+    {"pais": "Portugal", "codigo": "PRT", "conjunto": "calibracao", "area": [-9, 38, -7, 40]},
+    {"pais": "Canada", "codigo": "CAN", "conjunto": "teste", "area": [-124, 53, -122, 55]},
+    {"pais": "Spain", "codigo": "ESP", "conjunto": "teste", "area": [-4, 39, -2, 41]},
+    {"pais": "Chile", "codigo": "CHL", "conjunto": "teste", "area": [-74, -39, -72, -37]},
+    {"pais": "Zambia", "codigo": "ZMB", "conjunto": "teste", "area": [26, -15, 28, -13]},
+    {"pais": "India", "codigo": "IND", "conjunto": "teste", "area": [78, 20, 80, 22]},
+    {"pais": "Grenada", "codigo": "GRD", "conjunto": "teste", "area": [-62, 12, -61, 12.75]}
+  ],
+  "criterios_publicacao": {
+    "minimo_rotulos_por_conjunto": 500,
+    "minimo_positivos_por_conjunto": 30,
+    "minimo_negativos_por_conjunto": 30,
+    "minimo_paises_com_duas_classes_por_conjunto": 3,
+    "auc_minima_teste": 0.55,
+    "validacao_cruzada_paises": true,
+    "brier_teste_melhor_que_bruto_e_referencia": true
+  }
+}
