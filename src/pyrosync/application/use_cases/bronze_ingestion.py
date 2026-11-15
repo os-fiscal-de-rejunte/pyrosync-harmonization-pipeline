@@ -238,9 +238,12 @@ class BronzeIngestionUseCase:
             return list(self._shards_by_id.values())
         selected: list[SpatialShardSpec] = []
         for sid in shard_ids:
-            if sid not in self._shards_by_id:
-                raise ConfigurationError(f"Unknown shard_id requested: {sid!r}")
-            selected.append(self._shards_by_id[sid])
+            spec = self._shards_by_id.get(sid)
+            if spec is None:
+                if self._global_planner is None:
+                    raise ConfigurationError(f"Unknown shard_id requested: {sid!r}")
+                spec = self._global_planner.registry.get_shard(sid)
+            selected.append(spec)
         return selected
 
     def _select_global_shards(self, shard_ids: Sequence[str]) -> list[SpatialShardSpec]:

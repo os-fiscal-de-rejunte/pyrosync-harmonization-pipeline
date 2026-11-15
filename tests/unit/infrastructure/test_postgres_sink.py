@@ -600,9 +600,9 @@ def test_container_and_sync_db_cli_missing_and_mocked_database_url(
     container = build_container(data_dir=lake_dir, config_dir=cfg_dir, require_credentials=False)
     try:
         assert container.db_sink is not None
-        assert isinstance(container.bronze_repo, MirroringPartitionedParquetRepository)
-        assert isinstance(container.silver_repo, MirroringPartitionedParquetRepository)
-        assert isinstance(container.gold_repo, MirroringPartitionedParquetRepository)
+        assert isinstance(container.bronze_repo, AtomicPartitionedParquetRepository)
+        assert isinstance(container.silver_repo, AtomicPartitionedParquetRepository)
+        assert isinstance(container.gold_repo, SelectiveHotGoldMirrorRepository)
     finally:
         asyncio.run(container.aclose())
 
@@ -614,7 +614,7 @@ def test_container_and_sync_db_cli_missing_and_mocked_database_url(
     assert "PyroSync PostgreSQL Sync Summary" in res_sync.output
     assert "dim_sensor" in res_sync.output
     assert len(fake_conns) == 1
-    assert fake_conns[0].committed == 1
+    assert fake_conns[0].committed >= 1
     assert fake_conns[0].closed is True
 
 

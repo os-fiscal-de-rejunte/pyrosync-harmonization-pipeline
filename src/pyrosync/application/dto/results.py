@@ -46,6 +46,7 @@ class PipelineRunReport:
     silver: LayerExecutionSummary
     gold: LayerExecutionSummary
     errors: tuple[str, ...] = ()
+    ml_features: LayerExecutionSummary | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -54,6 +55,7 @@ class PipelineRunReport:
             and self.bronze.units_failed == 0
             and self.silver.units_failed == 0
             and self.gold.units_failed == 0
+            and (self.ml_features is None or self.ml_features.units_failed == 0)
         )
 
 

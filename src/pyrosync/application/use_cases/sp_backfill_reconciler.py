@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import calendar
 import time
-from collections.abc import Sequence
-from datetime import date
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, date, datetime
 from uuid import uuid4
 
 from pyrosync.application.coordination.partition_planner import iter_month_windows
@@ -22,6 +22,7 @@ from pyrosync.domain.models.entities import SensorSpec, SpatialShardSpec
 from pyrosync.domain.models.enums import SensorFamily, SourceAPI
 from pyrosync.domain.models.value_objects import ShardScope
 from pyrosync.domain.ports.checkpoints import CheckpointStorePort
+from pyrosync.domain.ports.sharding import ShardRegistryPort
 from pyrosync.domain.ports.telemetry import MetricsCollectorPort, TelemetryLoggerPort
 
 _RECONCILE_APIS: tuple[SourceAPI, ...] = (
@@ -48,6 +49,8 @@ class SpBackfillReconcilerUseCase:
         logger: TelemetryLoggerPort,
         metrics: MetricsCollectorPort,
         gold_ml_features: GoldMLFeatureUseCase | None = None,
+        shard_registry: ShardRegistryPort | None = None,
+        hot_prune_fn: Callable[[date], Mapping[str, int]] | None = None,
     ) -> None:
         self._watermarks = watermark_service
         self._checkpoints = checkpoint_store
@@ -60,17 +63,37 @@ class SpBackfillReconcilerUseCase:
         self._logger = logger
         self._metrics = metrics
         self._gold_ml_features = gold_ml_features
+        self._shard_registry = shard_registry
+        self._hot_prune_fn = hot_prune_fn
+
+    def _validate_shard_id(self, shard_id: str) -> None:
+        if shard_id in self._shards_by_id:
+            return
+        if self._shard_registry is not None:
+            self._shard_registry.get_shard(shard_id)
+            return
+        raise ConfigurationError(f"Unknown shard_id requested: {shard_id!r}")
+
+    def _known_shard_ids(self) -> set[str]:
+        known = set(self._shards_by_id)
+        if self._shard_registry is not None:
+            known.update(s.shard_id for s in self._shard_registry.all_land_shards())
+        return known
 
     async def reconcile(self, request: ReconcileSPRequest) -> LayerExecutionSummary:
         """Re-ingests newly confirmed SP partitions and rebuilds Silver + Gold."""
         t0 = time.perf_counter()
         run_id = request.run_id or f"reconcile-{uuid4().hex[:12]}"
-        target_shards = (
-            list(request.shard_ids) if request.shard_ids else list(self._shards_by_id.keys())
-        )
+        if request.shard_ids:
+            target_shards = list(request.shard_ids)
+        elif request.global_fanout and self._shard_registry is not None:
+            reg_ids = [s.shard_id for s in self._shard_registry.all_land_shards()]
+            target_shards = reg_ids if reg_ids else list(self._shards_by_id.keys())
+        else:
+            target_shards = list(self._shards_by_id.keys())
         for sid in target_shards:
-            if sid not in self._shards_by_id:
-                raise ConfigurationError(f"Unknown shard_id requested: {sid!r}")
+            self._validate_shard_id(sid)
+        known_shard_ids = self._known_shard_ids()
 
         sp_cutoffs_by_family, max_sp_by_product = await self._watermarks.resolve_sp_cutoffs(
             self._sensors
@@ -91,7 +114,7 @@ class SpBackfillReconcilerUseCase:
 
         families = sorted({s.sensor_family for s in self._sensors}, key=lambda f: f.value)
         shard_cutoffs_map = self._watermarks.finalized_cutoffs_for_shards(
-            list(self._shards_by_id), families
+            sorted(known_shard_ids), families
         )
 
         def _record_gold_commits(
@@ -230,7 +253,7 @@ class SpBackfillReconcilerUseCase:
                     neighbor_sp_cutoffs=shard_cutoffs_map,
                 )
                 for nb_id in gold_res.dirty_neighbor_shards:
-                    if nb_id in self._shards_by_id:
+                    if nb_id in known_shard_ids:
                         key = (nb_id, year, month)
                         prev_cut = dirty_neighbors.get(key)
                         dirty_neighbors[key] = (
@@ -239,7 +262,7 @@ class SpBackfillReconcilerUseCase:
                             else max(prev_cut, effective_cutoff)
                         )
                 for own_id in gold_res.touched_owner_shards:
-                    if own_id in self._shards_by_id:
+                    if own_id in known_shard_ids:
                         owner_refresh.setdefault(own_id, set()).update(gold_res.affected_years)
                 _, last_dom = calendar.monthrange(year, month)
                 month_finalized = date(year, month, last_dom) <= all_sp_cutoff
@@ -297,7 +320,7 @@ class SpBackfillReconcilerUseCase:
                 neighbor_sp_cutoffs=shard_cutoffs_map,
             )
             for own_id in nb_res.touched_owner_shards:
-                if own_id in self._shards_by_id:
+                if own_id in known_shard_ids:
                     owner_refresh.setdefault(own_id, set()).update(nb_res.affected_years)
             _, last_dom = calendar.monthrange(year, month)
             nb_finalized = date(year, month, last_dom) <= all_sp_cutoff
@@ -320,6 +343,9 @@ class SpBackfillReconcilerUseCase:
                     )
                 )
                 total_rows += ml_rows
+
+        if self._hot_prune_fn is not None and (units_succeeded > 0 or ml_partitions):
+            self._hot_prune_fn(request.as_of_date or datetime.now(UTC).date())
 
         elapsed = time.perf_counter() - t0
         self._metrics.increment("sp_reconcile.rows_written", value=float(total_rows))

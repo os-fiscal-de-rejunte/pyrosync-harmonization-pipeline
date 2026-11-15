@@ -29,6 +29,7 @@ from pyrosync.domain.ports.repositories import (
     PartitionedParquetRepositoryPort,
     QuarantineSinkPort,
 )
+from pyrosync.domain.ports.sharding import ShardRegistryPort
 from pyrosync.domain.ports.telemetry import MetricsCollectorPort, TelemetryLoggerPort
 from pyrosync.domain.ports.transformers import SilverTransformerPort
 
@@ -47,6 +48,7 @@ class SilverCleaningUseCase:
         logger: TelemetryLoggerPort,
         metrics: MetricsCollectorPort,
         shards: Sequence[SpatialShardSpec],
+        shard_registry: ShardRegistryPort | None = None,
     ) -> None:
         self._bronze = bronze_repo
         self._silver = silver_repo
@@ -55,6 +57,15 @@ class SilverCleaningUseCase:
         self._logger = logger
         self._metrics = metrics
         self._shards_by_id = {s.shard_id: s for s in shards}
+        self._shard_registry = shard_registry
+
+    def _validate_shard_id(self, shard_id: str) -> None:
+        if shard_id in self._shards_by_id:
+            return
+        if self._shard_registry is not None:
+            self._shard_registry.get_shard(shard_id)
+            return
+        raise ConfigurationError(f"Unknown shard_id requested: {shard_id!r}")
 
     def execute(self, request: CleanRequest) -> LayerExecutionSummary:
         """Executes Silver validation, standardization, and dead-letter quarantine routing."""
@@ -64,8 +75,7 @@ class SilverCleaningUseCase:
             list(request.shard_ids) if request.shard_ids else list(self._shards_by_id.keys())
         )
         for sid in target_shards:
-            if sid not in self._shards_by_id:
-                raise ConfigurationError(f"Unknown shard_id requested: {sid!r}")
+            self._validate_shard_id(sid)
 
         active_keys = request.datasets or tuple(
             k for k in _ALL_SILVER_KEYS if k in self._transformers

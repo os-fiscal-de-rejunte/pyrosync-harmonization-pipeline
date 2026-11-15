@@ -512,8 +512,17 @@ class PostgresMedallionSink(MedallionDatabaseSinkPort):
         try:
             with conn.cursor() as cur:
                 for table_name, stmt, params in statements:
-                    cur.execute(stmt, params)
-                    deleted[table_name] = max(0, int(getattr(cur, "rowcount", 0) or 0))
+                    sp_name = sql.Identifier(f"sp_prune_{table_name}")
+                    cur.execute(sql.SQL("SAVEPOINT {}").format(sp_name))
+                    try:
+                        cur.execute(stmt, params)
+                        row_count = max(0, int(getattr(cur, "rowcount", 0) or 0))
+                    except psycopg.errors.UndefinedTable:
+                        cur.execute(sql.SQL("ROLLBACK TO SAVEPOINT {}").format(sp_name))
+                        deleted[table_name] = 0
+                    else:
+                        cur.execute(sql.SQL("RELEASE SAVEPOINT {}").format(sp_name))
+                        deleted[table_name] = row_count
             conn.commit()
             return deleted
         except Exception as exc:

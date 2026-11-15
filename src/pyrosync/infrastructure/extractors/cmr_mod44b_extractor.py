@@ -250,7 +250,7 @@ class CmrMod44bExtractor(GlobalBatchExtractorPort):
                         row_count=row_count,
                     )
                     lfs.append(decoded)
-                except Exception:
+                except BaseException:
                     self._tile_ledger.mark_tile_granule_status(
                         tile_id, product, ledger_date, WorkUnitStatus.FAILED
                     )

@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,10 +21,11 @@ from pyrosync.application.coordination.watermark_service import WatermarkService
 from pyrosync.application.use_cases.bronze_ingestion import BronzeIngestionUseCase
 from pyrosync.application.use_cases.gold_dimensions import GoldDimensionBuilderUseCase
 from pyrosync.application.use_cases.gold_harmonization import GoldHarmonizationUseCase
+from pyrosync.application.use_cases.gold_ml_features import GoldMLFeatureUseCase
 from pyrosync.application.use_cases.silver_cleaning import SilverCleaningUseCase
 from pyrosync.application.use_cases.sp_backfill_reconciler import SpBackfillReconcilerUseCase
 from pyrosync.domain.exceptions import AuthenticationError, ConfigurationError
-from pyrosync.domain.models.entities import SensorSpec, SpatialShardSpec
+from pyrosync.domain.models.entities import AoiPresetSpec, SensorSpec, SpatialShardSpec
 from pyrosync.domain.models.enums import SourceAPI
 from pyrosync.domain.policies.global_sharding import shards_from_aoi_presets
 from pyrosync.domain.ports.extractors import DataExtractorPort, GlobalBatchExtractorPort
@@ -80,14 +82,18 @@ from pyrosync.infrastructure.harmonization.st_dbscan_strategy import (
 from pyrosync.infrastructure.http.resilient_client import ResilientHttpClient
 from pyrosync.infrastructure.http.token_bucket import TokenBucketRateLimiter
 from pyrosync.infrastructure.persistence.blob_raw_store import RawBlobStore
+from pyrosync.infrastructure.persistence.object_storage_repository import (
+    ObjectStorageParquetRepository,
+)
 from pyrosync.infrastructure.persistence.parquet_repository import (
     AtomicPartitionedParquetRepository,
 )
-from pyrosync.infrastructure.persistence.postgres_sink import (
-    MirroringPartitionedParquetRepository,
-    PostgresMedallionSink,
-)
+from pyrosync.infrastructure.persistence.postgres_sink import PostgresMedallionSink
 from pyrosync.infrastructure.persistence.quarantine_sink import QuarantineSink
+from pyrosync.infrastructure.persistence.selective_hot_sink import (
+    BoundedHotTierSyncPolicy,
+    SelectiveHotGoldMirrorRepository,
+)
 from pyrosync.infrastructure.persistence.sqlite_checkpoint_store import SqliteCheckpointStore
 from pyrosync.infrastructure.sharding import LandShardRegistry
 from pyrosync.infrastructure.telemetry.structlog_logger import (
@@ -212,6 +218,7 @@ class PyroSyncContainer:
     settings: PyroSyncSettings
     harmonization: HarmonizationConfig
     shards: tuple[SpatialShardSpec, ...]
+    aoi_presets: dict[str, AoiPresetSpec]
     sensors: tuple[SensorSpec, ...]
     has_firms_credentials: bool
     logger: StructlogTelemetryLogger
@@ -222,6 +229,7 @@ class PyroSyncContainer:
     silver_repo: PartitionedParquetRepositoryPort
     gold_repo: PartitionedParquetRepositoryPort
     db_sink: MedallionDatabaseSinkPort | None
+    hot_policy: BoundedHotTierSyncPolicy
     quarantine_sink: QuarantineSink
     extractor_factory: ExtractorFactory
     shard_registry: ShardRegistryPort
@@ -233,6 +241,7 @@ class PyroSyncContainer:
     silver_cleaning: SilverCleaningUseCase
     gold_dimensions: GoldDimensionBuilderUseCase
     gold_harmonization: GoldHarmonizationUseCase
+    gold_ml_features: GoldMLFeatureUseCase
     sp_backfill_reconciler: SpBackfillReconcilerUseCase
     pipeline_runner: PipelineRunner
     _owned_http_clients: tuple[httpx.AsyncClient, ...]
@@ -253,6 +262,43 @@ class PyroSyncContainer:
                 stack.push_async_callback(client.aclose)
 
 
+_ColdRepo = AtomicPartitionedParquetRepository | ObjectStorageParquetRepository
+
+
+def _build_cold_repositories(
+    loaded_settings: PyroSyncSettings,
+) -> tuple[_ColdRepo, _ColdRepo, _ColdRepo]:
+    if loaded_settings.cold_backend == "s3":
+        raw_uri = (loaded_settings.cold_store_uri or "").strip().rstrip("/")
+        if not raw_uri:
+            raise ConfigurationError("PYROSYNC_COLD_STORE_URI is required when cold_backend='s3'")
+        return (
+            ObjectStorageParquetRepository(
+                f"{raw_uri}/bronze",
+                cache_dir=loaded_settings.bronze_dir / "_s3_cache",
+                endpoint_url=loaded_settings.s3_endpoint_url,
+                region_name=loaded_settings.aws_region,
+            ),
+            ObjectStorageParquetRepository(
+                f"{raw_uri}/silver",
+                cache_dir=loaded_settings.silver_dir / "_s3_cache",
+                endpoint_url=loaded_settings.s3_endpoint_url,
+                region_name=loaded_settings.aws_region,
+            ),
+            ObjectStorageParquetRepository(
+                f"{raw_uri}/gold",
+                cache_dir=loaded_settings.gold_dir / "_s3_cache",
+                endpoint_url=loaded_settings.s3_endpoint_url,
+                region_name=loaded_settings.aws_region,
+            ),
+        )
+    return (
+        AtomicPartitionedParquetRepository(loaded_settings.bronze_dir),
+        AtomicPartitionedParquetRepository(loaded_settings.silver_dir),
+        AtomicPartitionedParquetRepository(loaded_settings.gold_dir),
+    )
+
+
 def build_container(
     *,
     settings: PyroSyncSettings | None = None,
@@ -264,8 +310,12 @@ def build_container(
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     appeears_initial_poll_seconds: float = 15.0,
     appeears_max_poll_seconds: float = 120.0,
+    hot_window_days: int | None = None,
+    recreate_on_schema_drift: bool = False,
 ) -> PyroSyncContainer:
     """Constructs and wires all PyroSync layers cleanly using config YAML + env settings."""
+    if hot_window_days is not None and hot_window_days < 1:
+        raise ConfigurationError(f"hot_window_days must be >= 1, got {hot_window_days}")
     loaded_settings, has_firms = _resolve_settings(
         settings,
         data_dir=data_dir,
@@ -280,8 +330,9 @@ def build_container(
     metrics = InMemoryMetricsCollector()
 
     shards_manifest = load_shards_manifest(loaded_settings.config_dir)
+    aoi_presets = shards_manifest.presets_to_domain()
     shards = shards_from_aoi_presets(
-        list(shards_manifest.presets_to_domain().values()),
+        list(aoi_presets.values()),
         shard_resolution=shards_manifest.shard_resolution,
     )
     sensors = tuple(load_sensors(loaded_settings.config_dir))
@@ -321,10 +372,34 @@ def build_container(
 
     checkpoint_store = SqliteCheckpointStore(loaded_settings.checkpoint_db_path)
     raw_blob_store = RawBlobStore(loaded_settings.raw_blobs_dir)
-    local_bronze_repo = AtomicPartitionedParquetRepository(loaded_settings.bronze_dir)
-    local_silver_repo = AtomicPartitionedParquetRepository(loaded_settings.silver_dir)
-    local_gold_repo = AtomicPartitionedParquetRepository(loaded_settings.gold_dir)
+    bronze_repo, silver_repo, cold_gold_repo = _build_cold_repositories(loaded_settings)
     quarantine_sink = QuarantineSink(loaded_settings.quarantine_dir)
+
+    det_days = (
+        hot_window_days
+        if hot_window_days is not None
+        else loaded_settings.hot_window_detections_days
+    )
+    evt_days = (
+        hot_window_days if hot_window_days is not None else loaded_settings.hot_window_events_days
+    )
+    grid_days = (
+        hot_window_days
+        if hot_window_days is not None
+        else loaded_settings.hot_window_grid_alerts_days
+    )
+    fc_days = (
+        hot_window_days
+        if hot_window_days is not None
+        else loaded_settings.hot_window_forecasts_days
+    )
+    hot_policy = BoundedHotTierSyncPolicy(
+        detections_days=det_days,
+        events_days=evt_days,
+        grid_alerts_days=grid_days,
+        forecasts_days=fc_days,
+        forecast_min_prob=loaded_settings.hot_forecast_min_prob,
+    )
 
     dispatcher = AsyncDispatcher(
         checkpoint_store=checkpoint_store,
@@ -340,24 +415,31 @@ def build_container(
 
     created_clients: list[httpx.AsyncClient] = []
     db_sink: MedallionDatabaseSinkPort | None = None
+    hot_prune_fn: Callable[[date], dict[str, int]] | None = None
     try:
         db_url = loaded_settings.resolved_database_url
         if db_url is not None:
-            db_sink = PostgresMedallionSink(db_url)
-        bronze_repo: PartitionedParquetRepositoryPort = (
-            MirroringPartitionedParquetRepository(local_bronze_repo, db_sink)
-            if db_sink is not None
-            else local_bronze_repo
-        )
-        silver_repo: PartitionedParquetRepositoryPort = (
-            MirroringPartitionedParquetRepository(local_silver_repo, db_sink)
-            if db_sink is not None
-            else local_silver_repo
-        )
+            pg_sink = PostgresMedallionSink(
+                db_url,
+                recreate_on_schema_drift=recreate_on_schema_drift,
+            )
+            db_sink = pg_sink
+
+            def _prune_hot_windows(as_of_date: date) -> dict[str, int]:
+                return pg_sink.prune_expired_hot_windows(
+                    as_of_date,
+                    detections_days=det_days,
+                    events_days=evt_days,
+                    grid_alerts_days=grid_days,
+                    forecasts_days=fc_days,
+                )
+
+            hot_prune_fn = _prune_hot_windows
+
         gold_repo: PartitionedParquetRepositoryPort = (
-            MirroringPartitionedParquetRepository(local_gold_repo, db_sink)
+            SelectiveHotGoldMirrorRepository(cold_gold_repo, db_sink, policy=hot_policy)
             if db_sink is not None
-            else local_gold_repo
+            else cold_gold_repo
         )
         base_http_client = httpx.AsyncClient(timeout=60.0, **client_kwargs)
         created_clients.append(base_http_client)
@@ -676,6 +758,7 @@ def build_container(
             logger=logger,
             metrics=metrics,
             shards=shards,
+            shard_registry=shard_registry,
         )
 
         gold_dimensions = GoldDimensionBuilderUseCase(
@@ -706,6 +789,16 @@ def build_container(
             min_ipw_clear_fraction=harmonization.min_ipw_clear_fraction,
         )
 
+        ml_cfg = harmonization.ml_features
+        gold_ml_features = GoldMLFeatureUseCase(
+            gold_repo=gold_repo,
+            dry_streak_lookback_days=ml_cfg.dry_streak_lookback_days,
+            vi_composite_shift_days=ml_cfg.vi_composite_shift_days,
+            negative_sample_rate_valid_zero=ml_cfg.negative_sample_rate_valid_zero,
+            sp_train_only=ml_cfg.sp_train_only,
+            feature_spec_version=ml_cfg.feature_spec_version,
+        )
+
         sp_backfill_reconciler = SpBackfillReconcilerUseCase(
             watermark_service=watermark_service,
             checkpoint_store=checkpoint_store,
@@ -717,6 +810,9 @@ def build_container(
             sensors=sensors,
             logger=logger,
             metrics=metrics,
+            gold_ml_features=gold_ml_features,
+            shard_registry=shard_registry,
+            hot_prune_fn=hot_prune_fn,
         )
 
         pipeline_runner = PipelineRunner(
@@ -729,12 +825,16 @@ def build_container(
             sensors=sensors,
             logger=logger,
             metrics=metrics,
+            gold_ml_features=gold_ml_features,
+            shard_registry=shard_registry,
+            hot_prune_fn=hot_prune_fn,
         )
 
         return PyroSyncContainer(
             settings=loaded_settings,
             harmonization=harmonization,
             shards=shards,
+            aoi_presets=aoi_presets,
             sensors=sensors,
             has_firms_credentials=has_firms,
             logger=logger,
@@ -745,6 +845,7 @@ def build_container(
             silver_repo=silver_repo,
             gold_repo=gold_repo,
             db_sink=db_sink,
+            hot_policy=hot_policy,
             quarantine_sink=quarantine_sink,
             extractor_factory=extractor_factory,
             shard_registry=shard_registry,
@@ -756,6 +857,7 @@ def build_container(
             silver_cleaning=silver_cleaning,
             gold_dimensions=gold_dimensions,
             gold_harmonization=gold_harmonization,
+            gold_ml_features=gold_ml_features,
             sp_backfill_reconciler=sp_backfill_reconciler,
             pipeline_runner=pipeline_runner,
             _owned_http_clients=tuple(created_clients),
